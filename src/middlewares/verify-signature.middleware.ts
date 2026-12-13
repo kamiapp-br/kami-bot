@@ -6,6 +6,11 @@ import { timingSafeEqual } from 'crypto';
 /** Tolerância do timestamp da interação (mesma janela recomendada pelo Discord). */
 export const SIGNATURE_MAX_AGE_SECONDS = 300;
 
+// Rotas que não passam por autenticação: o ping é usado por health checks de
+// deploy/failover e não expõe dados. O /health/status (consulta o banco)
+// continua exigindo o API_TOKEN.
+const PUBLIC_ROUTES = new Set(['GET|/health/ping', 'HEAD|/health/ping']);
+
 function tokenMatches(provided: string | undefined, expected: string | undefined): boolean {
     if (!provided || !expected) {
         return false;
@@ -18,7 +23,13 @@ function tokenMatches(provided: string | undefined, expected: string | undefined
 }
 
 export default function verifySignature(req: Request, res: Response, next: NextFunction) {
-    if (`${req.method}|${req.baseUrl}${req.path}` == 'POST|/interactions') {
+    const route = `${req.method}|${req.baseUrl}${req.path}`;
+
+    if (PUBLIC_ROUTES.has(route)) {
+        return next();
+    }
+
+    if (route == 'POST|/interactions') {
         const signature = req.get('x-signature-ed25519')!;
         const timestamp = req.get('x-signature-timestamp')!;
 

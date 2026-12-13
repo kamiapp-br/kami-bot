@@ -1,0 +1,103 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-kami-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-casper:
+    name: Deploy casper
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: SSH deploy
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST_CASPER }}
+          username: ${{ secrets.SSH_USER_CASPER }}
+          key: ${{ secrets.SSH_KEY_CASPER }}
+          fingerprint: ${{ secrets.SSH_FINGERPRINT_CASPER }}
+          script_stop: true
+          command_timeout: 10m
+          script: |
+            set -eu
+            export NVM_DIR="$HOME/.nvm"
+            if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi
+            command -v npm >/dev/null 2>&1 || { echo "npm não encontrado no PATH do SSH" >&2; exit 1; }
+            cd ./projects/kami-bot
+            git fetch -q origin main
+            git reset --hard "${{ github.sha }}"
+            npm ci --no-audit --no-fund
+            npm run build
+            pm2 restart ecosystem.config.js
+            curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 \
+              http://127.0.0.1:3003/health/ping
+
+  deploy-balthasar:
+    name: Deploy balthasar
+    if: github.ref == 'refs/heads/main'
+    needs: deploy-casper
+    runs-on: [self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: SSH deploy
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST_BALTHASAR }}
+          username: ${{ secrets.SSH_USER_BALTHASAR }}
+          key: ${{ secrets.SSH_KEY_BALTHASAR }}
+          fingerprint: ${{ secrets.SSH_FINGERPRINT_BALTHASAR }}
+          script_stop: true
+          command_timeout: 10m
+          script: |
+            set -eu
+            export NVM_DIR="$HOME/.nvm"
+            if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi
+            command -v npm >/dev/null 2>&1 || { echo "npm não encontrado no PATH do SSH" >&2; exit 1; }
+            cd ./projects/kami-bot
+            git fetch -q origin main
+            git reset --hard "${{ github.sha }}"
+            npm ci --no-audit --no-fund
+            npm run build
+            pm2 restart ecosystem.config.js
+            curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 \
+              http://127.0.0.1:3003/health/ping
+
+  deploy-melchior:
+    name: Deploy melchior
+    if: github.ref == 'refs/heads/main'
+    needs: deploy-balthasar
+    runs-on: [self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: SSH deploy
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST_MELCHIOR }}
+          username: ${{ secrets.SSH_USER_MELCHIOR }}
+          key: ${{ secrets.SSH_KEY_MELCHIOR }}
+          fingerprint: ${{ secrets.SSH_FINGERPRINT_MELCHIOR }}
+          script_stop: true
+          command_timeout: 10m
+          script: |
+            set -eu
+            export NVM_DIR="$HOME/.nvm"
+            if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi
+            command -v npm >/dev/null 2>&1 || { echo "npm não encontrado no PATH do SSH" >&2; exit 1; }
+            cd ./projects/kami-bot
+            git fetch -q origin main
+            git reset --hard "${{ github.sha }}"
+            npm ci --no-audit --no-fund
+            npm run build
+            pm2 restart ecosystem.config.js
+            curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 \
+              http://127.0.0.1:3003/health/ping

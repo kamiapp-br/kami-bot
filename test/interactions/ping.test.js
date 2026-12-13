@@ -57,13 +57,31 @@ describe('PING (HTTP puro, sem chamada externa)', () => {
 });
 
 describe('Autenticação das rotas internas (API_TOKEN)', () => {
-    it('aceita o token correto e rejeita token inválido', async () => {
-        const ok = await request(app).get('/health/ping').set('Authorization', process.env.API_TOKEN);
+    it('não exige token no /health/ping', async () => {
+        const semToken = await request(app).get('/health/ping');
+
+        expect(semToken.status).toBe(200);
+        expect(semToken.body.pong).toBe(true);
+
+        const tokenErrado = await request(app).get('/health/ping').set('Authorization', 'token-errado');
+
+        expect(tokenErrado.status).toBe(200);
+    });
+
+    it('continua exigindo token no /health/status', async () => {
+        const semToken = await request(app).get('/health/status');
+
+        expect(semToken.status).toBe(403);
+
+        const tokenErrado = await request(app).get('/health/status').set('Authorization', 'token-errado');
+
+        expect(tokenErrado.status).toBe(403);
+
+        mockDb.$queryRaw.mockResolvedValueOnce([{ ok: true }]);
+
+        const ok = await request(app).get('/health/status').set('Authorization', process.env.API_TOKEN);
 
         expect(ok.status).toBe(200);
-
-        const bad = await request(app).get('/health/ping').set('Authorization', 'token-errado');
-
-        expect(bad.status).toBe(403);
+        expect(ok.body).toMatchObject({ status: 'healthy', db: 'ok' });
     });
 });
