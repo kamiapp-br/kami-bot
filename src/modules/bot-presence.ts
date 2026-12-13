@@ -75,8 +75,4 @@ class BotPresence {
 
 const botPresence = new BotPresence();
 
-if (process.env.NODE_ENV !== 'test' && config.INSTANCE_TYPE === 'primary') {
-    void botPresence.enable();
-}
-
 export default botPresence;

@@ -1,18 +1,13 @@
-import dotenv from 'dotenv';
 import { Discord_Id, Channel_Id, Msg_Id } from '../types/validations';
 import { isInstanceRole, type InstanceRole } from '../types/instance';
 import process from 'node:process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-if (process.env.NODE_ENV === 'production') {
-    dotenv.config({ path: 'prod.env' });
-} else if (process.env.NODE_ENV === 'test') {
-    dotenv.config({ path: 'test.env' });
-} else {
-    dotenv.config({ path: '.env' });
-}
-
+// O arquivo de ambiente é carregado pelo próprio Node via
+// `--env-file-if-exists` (npm start e PM2 apontam para o `.env` da raiz).
+// Para usar outro caminho, defina `KAMI_ENV_FILE` no processo; não existe
+// loader próprio aqui e `prod.env`/`test.env` não são mais usados.
 const packageJson = JSON.parse(readFileSync(path.join(process.cwd(), 'package.json'), { encoding: 'utf-8' }));
 
 const instanceType = process.env.INSTANCE_TYPE;
@@ -42,6 +37,26 @@ function isValidHttpUrl(value: string | undefined): boolean {
     } catch {
         return false;
     }
+}
+
+function normalizeAgentStateUrl(value: string | undefined): string {
+    return (value?.trim() || 'http://127.0.0.1:3005').replace(/\/+$/, '');
+}
+
+function isLoopbackHost(hostname: string): boolean {
+    const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function toPositiveInteger(value: string | undefined, fallback: number): number {
+    const trimmed = value?.trim();
+
+    if (!trimmed) {
+        return fallback;
+    }
+
+    return Number(trimmed);
 }
 
 function requireNonEmpty(
@@ -86,31 +101,14 @@ const config: EnvVars = {
     INSTANCE_TYPE: instanceType as InstanceRole,
     LOGGER_URL: normalizeLoggerUrl(process.env.LOGGER_URL),
     LOGGER_TOKEN: process.env.LOGGER_TOKEN?.trim() || undefined,
-    INSTANCE_NAME: process.env.INSTANCE_NAME?.trim() || instanceType
+    INSTANCE_NAME: process.env.INSTANCE_NAME?.trim() || instanceType,
+    HOST_ID: process.env.HOST_ID?.trim() || undefined,
+    KAMI_DNS_JOB_ID: process.env.KAMI_DNS_JOB_ID?.trim() || 'kami-bot',
+    KAMI_DNS_AGENT_STATE_URL: normalizeAgentStateUrl(process.env.KAMI_DNS_AGENT_STATE_URL),
+    KAMI_DNS_CONTROL_TOKEN: process.env.KAMI_DNS_CONTROL_TOKEN?.trim() || undefined,
+    KAMI_DNS_STATE_STALE_MS: toPositiveInteger(process.env.KAMI_DNS_STATE_STALE_MS, 180000),
+    KAMI_DNS_BOOT_GRACE_MS: toPositiveInteger(process.env.KAMI_DNS_BOOT_GRACE_MS, 60000)
 };
-
-if (config.INSTANCE_TYPE !== 'primary') {
-    config.PRIMARY_INSTANCE_STATUS_URL = process.env.PRIMARY_INSTANCE_STATUS_URL as string;
-    config.PRIMARY_INSTANCE_API_TOKEN = process.env.PRIMARY_INSTANCE_API_TOKEN as string;
-    config.SECONDARY_INSTANCE_STATUS_URL = process.env.SECONDARY_INSTANCE_STATUS_URL as string;
-    config.SECONDARY_INSTANCE_API_TOKEN = process.env.SECONDARY_INSTANCE_API_TOKEN as string;
-
-    // Cloudflare DNS failover
-    config.CLOUDFLARE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
-    config.CLOUDFLARE_ZONE_ID = process.env.CLOUDFLARE_ZONE_ID;
-    config.CLOUDFLARE_DNS_RECORD_NAME = process.env.CLOUDFLARE_DNS_RECORD_NAME;
-    config.CLOUDFLARE_DNS_PRIMARY_TYPE = process.env.CLOUDFLARE_DNS_PRIMARY_TYPE as 'A' | 'AAAA' | 'CNAME' | undefined;
-    config.CLOUDFLARE_DNS_PRIMARY_CONTENT = process.env.CLOUDFLARE_DNS_PRIMARY_CONTENT;
-    config.CLOUDFLARE_DNS_PRIMARY_PROXIED = process.env.CLOUDFLARE_DNS_PRIMARY_PROXIED !== 'false';
-    config.CLOUDFLARE_DNS_SECONDARY_TYPE = process.env.CLOUDFLARE_DNS_SECONDARY_TYPE as
-        'A' | 'AAAA' | 'CNAME' | undefined;
-    config.CLOUDFLARE_DNS_SECONDARY_CONTENT = process.env.CLOUDFLARE_DNS_SECONDARY_CONTENT;
-    config.CLOUDFLARE_DNS_SECONDARY_PROXIED = process.env.CLOUDFLARE_DNS_SECONDARY_PROXIED !== 'false';
-    config.CLOUDFLARE_DNS_BACKUP_TYPE = process.env.CLOUDFLARE_DNS_BACKUP_TYPE as 'A' | 'AAAA' | 'CNAME' | undefined;
-    config.CLOUDFLARE_DNS_BACKUP_CONTENT = process.env.CLOUDFLARE_DNS_BACKUP_CONTENT;
-    config.CLOUDFLARE_DNS_BACKUP_PROXIED = process.env.CLOUDFLARE_DNS_BACKUP_PROXIED !== 'false';
-    config.CLOUDFLARE_DNS_TTL = Number(process.env.CLOUDFLARE_DNS_TTL) || 60;
-}
 
 function failConfig(errors: string[]): never {
     const message = `Configuração inválida:\n- ${errors.join('\n- ')}`;
@@ -174,20 +172,19 @@ if (config.LOGGER_TOKEN && !config.LOGGER_TOKEN.startsWith('klp_')) {
     validationErrors.push('LOGGER_TOKEN deve começar com "klp_"');
 }
 
-for (const [name, value] of [
-    ['PRIMARY_INSTANCE_STATUS_URL', config.PRIMARY_INSTANCE_STATUS_URL],
-    ['SECONDARY_INSTANCE_STATUS_URL', config.SECONDARY_INSTANCE_STATUS_URL]
-] as const) {
-    if (value && !isValidHttpUrl(value)) {
-        validationErrors.push(`${name} deve ser uma URL http(s) válida`);
-    }
+if (!isValidHttpUrl(config.KAMI_DNS_AGENT_STATE_URL)) {
+    validationErrors.push('KAMI_DNS_AGENT_STATE_URL deve ser uma URL http(s) válida');
+} else if (!isLoopbackHost(new URL(config.KAMI_DNS_AGENT_STATE_URL).hostname)) {
+    validationErrors.push('KAMI_DNS_AGENT_STATE_URL deve apontar para o loopback (127.0.0.1, localhost ou ::1)');
 }
 
-if (
-    config.CLOUDFLARE_DNS_TTL !== undefined &&
-    (!Number.isInteger(config.CLOUDFLARE_DNS_TTL) || config.CLOUDFLARE_DNS_TTL < 1)
-) {
-    validationErrors.push('CLOUDFLARE_DNS_TTL deve ser um inteiro positivo');
+for (const [name, value] of [
+    ['KAMI_DNS_STATE_STALE_MS', config.KAMI_DNS_STATE_STALE_MS],
+    ['KAMI_DNS_BOOT_GRACE_MS', config.KAMI_DNS_BOOT_GRACE_MS]
+] as const) {
+    if (!Number.isInteger(value) || value < 1) {
+        validationErrors.push(`${name} deve ser um inteiro positivo`);
+    }
 }
 
 if (validationErrors.length > 0) {

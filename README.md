@@ -51,20 +51,49 @@ A instância ativa do bot mantém as mensagens IRT sincronizadas com o site via 
 
 O bot pode ser instalado em servidores e na conta do usuário. Os comandos globais são registrados com `integration_types: [0, 1]` e `contexts: [0, 1, 2]`; os comandos owner-only continuam restritos ao servidor de teste. A opção `sync` de `/ficha_enviar` só funciona em servidores com o bot instalado: em DM ou em instalação apenas no usuário, a ficha é enviada sem sincronização e o usuário recebe um aviso.
 
+## Failover (kami-dns)
+
+O bot **não** faz failover DNS: quem decide o papel ativo é o agente `kami-dns`. O bot apenas consome o estado publicado e liga presença, status e sincronização de IRT quando `activeApp === INSTANCE_TYPE`.
+
+- **Push de controle** (o agente envia a cada 30s e nas transições, via loopback): `POST /internal/failover-state` com `Authorization: Bearer <KAMI_DNS_CONTROL_TOKEN>` e JSON `{ "jobId": "kami-bot", "hostId": "...", "localRole": "secondary", "dnsTarget": "primary", "activeApp": "secondary", "activeHostId": "...", "isLocalActive": true, "reason": "handback", "stateVersion": "2026-12-13T12:00:00.000Z" }`. A rota só aceita loopback (`403 loopback_only`), rejeita requisições com cabeçalhos de proxy (`403 proxied_request`), exige o token (`401 unauthorized`, ou `503 control_token_not_configured` sem a env) e responde `{ ok, applied, reason, stateVersion }`. `isLocalActive` é ignorado: o bot deriva `activeApp === INSTANCE_TYPE`.
+- **Diagnóstico**: `GET /internal/failover-state` (mesmas credenciais) devolve `{ ok, stale, receivedAt, state }`.
+- **Saúde pública**: `GET /health` (sem token, `Cache-Control: no-store`) devolve `{ ok, hostId, role, activeApp, isLocalActive, stale, stateVersion, timestamp }`. O `/health/ping` continua público e o `/health/status` continua exigindo `API_TOKEN`.
+- **Boot**: em produção o bot consulta `GET <KAMI_DNS_AGENT_STATE_URL>/jobs/<KAMI_DNS_JOB_ID>/state` (3s de timeout, retry a cada 5s até o grace). Sem estado resolvido, o `primary` assume e `secondary`/`backup` ficam passivos. Fora de produção não há boot nem timers.
+- **Sem sinal**: se o último push passar de `KAMI_DNS_STATE_STALE_MS`, o `/health` marca `stale: true` e um `ERROR failover.state.stale` é logado uma única vez; o último estado continua valendo (a instância não é desativada). O próximo push limpa o `stale`.
+
+| Variável                   | Obrigatória | Uso                                                                                |
+| -------------------------- | ----------- | ---------------------------------------------------------------------------------- |
+| `HOST_ID`                  | não         | nome do host no `/health`; quando definido, o push precisa trazer o mesmo `hostId` |
+| `KAMI_DNS_JOB_ID`          | não         | job do bot no agente; padrão `kami-bot`                                            |
+| `KAMI_DNS_AGENT_STATE_URL` | não         | URL do agente (loopback http(s)); padrão `http://127.0.0.1:3005`                   |
+| `KAMI_DNS_CONTROL_TOKEN`   | não         | token do push de controle; sem ele a rota interna responde `503`                   |
+| `KAMI_DNS_STATE_STALE_MS`  | não         | janela sem push antes de marcar `stale`; padrão `180000`                           |
+| `KAMI_DNS_BOOT_GRACE_MS`   | não         | tempo máximo do boot consultando o agente; padrão `60000`                          |
+
+Em produção, defina `HOST_ID` e `KAMI_DNS_CONTROL_TOKEN`: sem eles o bot loga `failover.host_id.missing`/`failover.control.disabled`, o `/health` fica sem `hostId` e o push de controle não é aceito.
+
+> **Segurança:** o `/internal/failover-state` **não** pode ser publicado no ingress. Mesmo com loopback + token, um proxy local (cloudflared/HAProxy) faz a requisição chegar como `127.0.0.1`; por isso a rota também rejeita cabeçalhos de proxy (`CF-Connecting-IP`, `X-Forwarded-For` etc.). Bloqueie `/internal/*` na borda e mantenha o token longo e aleatório.
+
+> **Risco conhecido (disponibilidade):** se o agente do host ativo cair e outro assumir, a instância antiga mantém o último estado (decisão de não derrubar o IRT) e pode escrever IRT/presença em paralelo até o agente local voltar. O alerta `failover.state.stale` sinaliza; mantenha o agente com autorestart e monitore o evento.
+
+## Configuração e execução
+
+As variáveis de ambiente vêm do `.env` da raiz, carregado pelo próprio Node com `--env-file-if-exists=.env` no `npm start` e no PM2 (`ecosystem.config.js`). Para usar outro arquivo, defina `KAMI_ENV_FILE` — o PM2 repassa o valor como `node_args`. Não existem mais `prod.env` nem `test.env`: o mesmo `.env` vale em desenvolvimento e produção, e o `NODE_ENV` definido no processo (pelo PM2, por exemplo) prevalece sobre o arquivo. Nos testes, `test/helpers/setup.js` define as variáveis antes do import do config, então nenhum arquivo é necessário.
+
 ## Logs
 
 O bot envia os eventos para o `kami-logger` por Socket.IO. O projeto no logger é `kami-bot-http` e os eventos chegam como `LOG` (`log-texto`), com `event`, `action`, `user_id`, `execution_ms` e os IDs de domínio.
 
-| Variável | Obrigatória | Uso |
-| --- | --- | --- |
-| `LOGGER_URL` | não | URL base do logger, sem `/socket.io` |
-| `LOGGER_TOKEN` | não | token `klp_` do projeto/ambiente |
-| `INSTANCE_NAME` | não | nome da instância; padrão `INSTANCE_TYPE` |
+| Variável        | Obrigatória | Uso                                       |
+| --------------- | ----------- | ----------------------------------------- |
+| `LOGGER_URL`    | não         | URL base do logger, sem `/socket.io`      |
+| `LOGGER_TOKEN`  | não         | token `klp_` do projeto/ambiente          |
+| `INSTANCE_NAME` | não         | nome da instância; padrão `INSTANCE_TYPE` |
 
 - `LOGGER_URL` e `LOGGER_TOKEN` devem ser definidos juntos; sem eles, o envio remoto fica desabilitado e o bot continua funcionando apenas com o console e os webhooks.
 - `LOGGER_URL` aceita `http` ou `https`; endereços internos via Tailscale/rede local podem usar `http`.
 - Os comandos/componentes são registrados como `discord.command`/`discord.component`, com `execution_ms` medido no handler da interação. Falhas usam `discord.command.failed`/`discord.component.failed`; rejeições usam `.rejected`.
-- Os webhooks do Discord continuam para avisos operacionais (WARN), comandos, inicialização da instância, DNS switch e eventos de failover (takeover/handback). Logs `ERROR` de aplicação vão para o kami-logger; o webhook de erro antigo só é usado como fallback quando o logger remoto está desabilitado.
+- Os webhooks do Discord continuam para avisos operacionais (WARN), comandos, inicialização da instância e eventos de failover (takeover/handback). Logs `ERROR` de aplicação vão para o kami-logger; o webhook de erro antigo só é usado como fallback quando o logger remoto está desabilitado.
 - Para um log sair somente no console (sem webhook e sem kami-logger), use `remote: false` no contexto: `logger.info('debug', { event: 'debug.local', remote: false })`.
 - Nenhum token, senha de ficha ou código de vínculo é enviado: o produtor redige senhas/códigos de opções sensíveis e o logger mascara os campos restantes.
 

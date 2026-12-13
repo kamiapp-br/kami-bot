@@ -68,6 +68,31 @@ describe('Autenticação das rotas internas (API_TOKEN)', () => {
         expect(tokenErrado.status).toBe(200);
     });
 
+    it('expõe o /health sem token com o hostId e o papel local', async () => {
+        const res = await request(app).get('/health');
+
+        expect(res.status).toBe(200);
+        expect(res.headers['cache-control']).toBe('no-store');
+        expect(res.body).toMatchObject({
+            ok: true,
+            hostId: 'melchior',
+            role: 'primary',
+            activeApp: 'primary',
+            isLocalActive: true,
+            stale: false
+        });
+        expect(typeof res.body.timestamp).toBe('number');
+
+        const comTokenErrado = await request(app).get('/health').set('Authorization', 'token-errado');
+
+        expect(comTokenErrado.status).toBe(200);
+
+        const comBarraFinal = await request(app).get('/health/');
+
+        expect(comBarraFinal.status).toBe(200);
+        expect(comBarraFinal.body.hostId).toBe('melchior');
+    });
+
     it('continua exigindo token no /health/status', async () => {
         const semToken = await request(app).get('/health/status');
 

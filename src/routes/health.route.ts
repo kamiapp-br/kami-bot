@@ -1,8 +1,24 @@
 import { Router, Request, Response } from 'express';
 import db from '../configs/database';
 import config from '../configs/config';
+import takeOver from '../modules/take-over';
 
 const router = Router();
+
+router.get('/', (req: Request, res: Response) => {
+    res.set('Cache-Control', 'no-store');
+
+    res.status(200).json({
+        ok: true,
+        hostId: config.HOST_ID ?? null,
+        role: config.INSTANCE_TYPE,
+        activeApp: takeOver.activeApp,
+        isLocalActive: takeOver.isActive(),
+        stale: takeOver.stale,
+        stateVersion: takeOver.stateVersion,
+        timestamp: Date.now()
+    });
+});
 
 router.get('/ping', (req: Request, res: Response) => {
     res.status(200).json({ pong: true, instance_type: config.INSTANCE_TYPE, timestamp: Date.now() });

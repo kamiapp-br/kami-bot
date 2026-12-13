@@ -36,23 +36,12 @@ declare global {
         LOGGER_URL?: string;
         LOGGER_TOKEN?: string;
         INSTANCE_NAME: string;
-        PRIMARY_INSTANCE_STATUS_URL?: string;
-        PRIMARY_INSTANCE_API_TOKEN?: string;
-        SECONDARY_INSTANCE_STATUS_URL?: string;
-        SECONDARY_INSTANCE_API_TOKEN?: string;
-        CLOUDFLARE_API_TOKEN?: string;
-        CLOUDFLARE_ZONE_ID?: string;
-        CLOUDFLARE_DNS_RECORD_NAME?: string;
-        CLOUDFLARE_DNS_PRIMARY_TYPE?: 'A' | 'AAAA' | 'CNAME';
-        CLOUDFLARE_DNS_PRIMARY_CONTENT?: string;
-        CLOUDFLARE_DNS_PRIMARY_PROXIED?: boolean;
-        CLOUDFLARE_DNS_SECONDARY_TYPE?: 'A' | 'AAAA' | 'CNAME';
-        CLOUDFLARE_DNS_SECONDARY_CONTENT?: string;
-        CLOUDFLARE_DNS_SECONDARY_PROXIED?: boolean;
-        CLOUDFLARE_DNS_BACKUP_TYPE?: 'A' | 'AAAA' | 'CNAME';
-        CLOUDFLARE_DNS_BACKUP_CONTENT?: string;
-        CLOUDFLARE_DNS_BACKUP_PROXIED?: boolean;
-        CLOUDFLARE_DNS_TTL?: number;
+        HOST_ID?: string;
+        KAMI_DNS_JOB_ID: string;
+        KAMI_DNS_AGENT_STATE_URL: string;
+        KAMI_DNS_CONTROL_TOKEN?: string;
+        KAMI_DNS_STATE_STALE_MS: number;
+        KAMI_DNS_BOOT_GRACE_MS: number;
     };
 
     interface Logger {

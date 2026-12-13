@@ -1,573 +1,650 @@
+import { ActivityType } from 'discord.js';
 import config from '../configs/config';
 import logger from '../configs/logger';
-import ms from 'ms';
+import { isInstanceRole, type InstanceRole } from '../types/instance';
 import botPresence from './bot-presence';
 import botStatus from './bot-status';
-import CloudflareDns from './cloudflare-dns';
-import type { DnsApplyResult, DnsRecordConfig, DnsTarget } from './cloudflare-dns';
-import { isAutomaticDnsEnabled } from './dns-policy';
-import { higherPriorityRoles, pickHandbackTarget, type InstanceRole } from '../types/instance';
-import { ActivityType } from 'discord.js';
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+/**
+ * Consumidor do estado publicado pelo agente kami-dns.
+ *
+ * O bot não decide mais failover: o agente é a fonte da verdade e envia o
+ * estado por push (`POST /internal/failover-state`). A presença, o status e o
+ * sync de IRT seguem `activeApp === INSTANCE_TYPE`.
+ */
 
-// Exige 3 ciclos consecutivos com um peer de maior prioridade online antes
-// de devolver o DNS (~3 min com o loop de 1 min).
-const HANDOVER_SUCCESSES_REQUIRED = 3;
+const DEFAULT_JOB_ID = 'kami-bot';
+const DEFAULT_AGENT_STATE_URL = 'http://127.0.0.1:3005';
+const DEFAULT_STALE_AFTER_MS = 180_000;
+const DEFAULT_BOOT_GRACE_MS = 60_000;
+const DEFAULT_BOOT_RETRY_MS = 5_000;
+const BOOT_REQUEST_TIMEOUT_MS = 3_000;
+/** Tolerância para relógios levemente adiantados no `stateVersion` do agente. */
+const STATE_VERSION_FUTURE_TOLERANCE_MS = 5 * 60_000;
+const MIN_STALE_CHECK_INTERVAL_MS = 5_000;
+const MAX_STALE_CHECK_INTERVAL_MS = 60_000;
+const MAX_CONTROL_TEXT_LENGTH = 200;
 
-// Mesmo comportamento do modelo anterior: 3 novas checagens, 10s entre elas,
-// antes de assumir.
-const TAKEOVER_CHECKS_REQUIRED = 3;
-const TAKEOVER_RETRY_DELAY = ms('10s');
-const STATUS_TIMEOUT = ms('15s');
-
-type FailoverPeer = {
-    role: InstanceRole;
-    statusUrl?: string;
-    apiToken?: string;
+const CONTINGENCY_PRESENCE = {
+    status: 'dnd' as const,
+    activities: [{ name: 'Instabilidade Detectada', type: ActivityType.Playing }]
 };
 
-class TakeOver {
-    public takingOver: boolean = false;
+const defaultSleep = (timeoutMs: number) => new Promise<void>(resolve => setTimeout(resolve, timeoutMs));
+
+export type FailoverSource = 'agent' | 'boot_fallback';
+
+export interface FailoverSnapshot {
+    dnsTarget: InstanceRole | null;
+    activeApp: InstanceRole | null;
+    activeHostId: string | null;
+    reason: string | null;
+    stateVersion: string;
+    source: FailoverSource;
+}
+
+export interface FailoverPushPayload {
+    jobId?: string;
+    hostId?: string;
+    localRole?: string;
+    dnsTarget?: InstanceRole | null;
+    activeApp?: InstanceRole | null;
+    activeHostId?: string | null;
+    /** Presente no contrato do agente, mas nunca confiado: derive de `activeApp`. */
+    isLocalActive?: boolean;
+    reason?: string | null;
+    stateVersion?: string;
+}
+
+export type ReceiveResult =
+    | { ok: true; applied: boolean; reason: 'accepted' | 'heartbeat' | 'older_version'; stateVersion: string }
+    | { ok: false; status: 400 | 409; error: string };
+
+type FetchResponseLike = { ok: boolean; status?: number; json: () => Promise<unknown> };
+type FetchLike = (url: string, init?: RequestInit) => Promise<FetchResponseLike>;
+
+interface AgentState {
+    ready: boolean;
+    dnsTarget: InstanceRole | null;
+    activeApp: InstanceRole | null;
+    activeHostId: string | null;
+    reason: string | null;
+    stateVersion: string;
+}
+
+export interface TakeOverOptions {
+    role?: InstanceRole;
+    jobId?: string;
+    hostId?: string;
+    agentStateUrl?: string;
+    token?: string;
+    staleAfterMs?: number;
+    bootGraceMs?: number;
+    bootRetryMs?: number;
+    bootRequestTimeoutMs?: number;
+    fetchImpl?: FetchLike;
+    now?: () => number;
+    sleep?: (timeoutMs: number) => Promise<void>;
+    onActive?: (snapshot: FailoverSnapshot) => void;
+    onInactive?: (snapshot: FailoverSnapshot) => void;
+    log?: Logger;
+    /** Liga o boot automático no construtor (default: NODE_ENV === 'production'). */
+    autoStart?: boolean;
+}
+
+function parseStateVersion(value: unknown): number | null {
+    if (typeof value !== 'string' || value.trim() === '') {
+        return null;
+    }
+
+    const time = Date.parse(value);
+
+    return Number.isFinite(time) ? time : null;
+}
+
+function asRoleOrNull(value: unknown): InstanceRole | null {
+    return isInstanceRole(value) ? value : null;
+}
+
+function readOptionalText(value: unknown): { ok: true; value: string | null } | { ok: false } {
+    if (value === undefined || value === null) {
+        return { ok: true, value: null };
+    }
+
+    if (typeof value !== 'string' || value.length > MAX_CONTROL_TEXT_LENGTH) {
+        return { ok: false };
+    }
+
+    const trimmed = value.trim();
+
+    return { ok: true, value: trimmed === '' ? null : trimmed };
+}
+
+function capitalizedRole(role: InstanceRole): string {
+    return role.charAt(0).toUpperCase() + role.slice(1);
+}
+
+export class TakeOver {
     private readonly role: InstanceRole;
-    private readonly peers: FailoverPeer[];
-    private failoverEnabled: boolean;
-    private handoverSuccessCount: number = 0;
-    private handoverTarget: InstanceRole | null = null;
-    private isChecking: boolean = false;
-    private readonly automaticDnsEnabled: boolean = isAutomaticDnsEnabled(config.NODE_ENV);
-    private dns: CloudflareDns | null = null;
-    private pendingDnsTarget: DnsTarget | null = null;
-    private pendingDnsRetryAt: number = 0;
-    private dnsRetryDelay: number = ms('1m');
-    private interval: NodeJS.Timeout | null = null;
+    private readonly jobId: string;
+    private readonly hostId?: string;
+    private readonly agentStateUrl: string;
+    /** Token exigido pela rota `/internal/failover-state` (vem do ambiente). */
+    public readonly controlToken?: string;
+    private readonly staleAfterMs: number;
+    private readonly bootGraceMs: number;
+    private readonly bootRetryMs: number;
+    private readonly bootRequestTimeoutMs: number;
+    private readonly fetchImpl: FetchLike;
+    private readonly now: () => number;
+    private readonly sleep: (timeoutMs: number) => Promise<void>;
+    private readonly onActiveHandler: (snapshot: FailoverSnapshot) => void;
+    private readonly onInactiveHandler: (snapshot: FailoverSnapshot) => void;
+    private readonly log: Logger;
 
-    constructor() {
-        this.role = config.INSTANCE_TYPE;
-        this.peers = this.buildPeers();
-        this.failoverEnabled =
-            this.role !== 'primary' &&
-            this.peers.every(peer => Boolean(peer.statusUrl && peer.apiToken)) &&
-            this.automaticDnsEnabled;
+    private current: FailoverSnapshot | null = null;
+    private lastReceivedAt: number | null = null;
+    private staleState = false;
+    private started = false;
+    private stopped = false;
+    private staleTimer: NodeJS.Timeout | null = null;
 
+    constructor(options: TakeOverOptions = {}) {
+        this.role = options.role ?? config.INSTANCE_TYPE;
+        this.jobId = options.jobId?.trim() || config.KAMI_DNS_JOB_ID || DEFAULT_JOB_ID;
+        this.hostId = options.hostId?.trim() || config.HOST_ID || undefined;
+        this.agentStateUrl =
+            options.agentStateUrl?.trim().replace(/\/+$/, '') ||
+            config.KAMI_DNS_AGENT_STATE_URL ||
+            DEFAULT_AGENT_STATE_URL;
+        this.controlToken = options.token?.trim() || config.KAMI_DNS_CONTROL_TOKEN || undefined;
+        this.staleAfterMs = options.staleAfterMs ?? config.KAMI_DNS_STATE_STALE_MS ?? DEFAULT_STALE_AFTER_MS;
+        this.bootGraceMs = options.bootGraceMs ?? config.KAMI_DNS_BOOT_GRACE_MS ?? DEFAULT_BOOT_GRACE_MS;
+        this.bootRetryMs = options.bootRetryMs ?? DEFAULT_BOOT_RETRY_MS;
+        this.bootRequestTimeoutMs = options.bootRequestTimeoutMs ?? BOOT_REQUEST_TIMEOUT_MS;
+        this.fetchImpl = options.fetchImpl ?? fetch;
+        this.now = options.now ?? Date.now;
+        this.sleep = options.sleep ?? defaultSleep;
+        this.log = options.log ?? logger;
+        this.onActiveHandler = options.onActive ?? (snapshot => this.handleActive(snapshot));
+        this.onInactiveHandler = options.onInactive ?? (snapshot => this.handleInactive(snapshot));
+
+        if (config.NODE_ENV === 'production') {
+            this.warnMissingControlConfig();
+        }
+
+        if (options.autoStart === true || (options.autoStart !== false && config.NODE_ENV === 'production')) {
+            void this.start();
+        } else if (options.autoStart !== false && process.env.NODE_ENV !== 'production') {
+            this.initPassiveConsumer();
+        }
+    }
+
+    public isActive(): boolean {
+        return this.current?.activeApp === this.role;
+    }
+
+    public get snapshot(): FailoverSnapshot | null {
+        return this.current;
+    }
+
+    public get stale(): boolean {
+        return this.staleState;
+    }
+
+    public get receivedAt(): number | null {
+        return this.lastReceivedAt;
+    }
+
+    public get activeApp(): InstanceRole | null {
+        return this.current?.activeApp ?? null;
+    }
+
+    public get stateVersion(): string | null {
+        return this.current?.stateVersion ?? null;
+    }
+
+    /** Para os timers e o boot em andamento. */
+    public stop(): void {
+        this.stopped = true;
+
+        if (this.staleTimer) {
+            clearInterval(this.staleTimer);
+            this.staleTimer = null;
+        }
+    }
+
+    /** Boot (GET único com retry) + timer de staleness. Usado pelo singleton. */
+    public async start(): Promise<void> {
+        if (this.started || this.stopped) {
+            return;
+        }
+
+        this.started = true;
+
+        await this.runBoot();
+
+        if (this.stopped) {
+            return;
+        }
+
+        this.startStaleTimer();
+    }
+
+    /**
+     * Aplica um push de controle vindo do kami-dns.
+     *
+     * Aceita versões mais novas (ou qualquer versão quando o snapshot atual é
+     * sintético) e trata versão igual como heartbeat: nada muda, mas o estado
+     * volta a ser considerado fresco.
+     */
+    public receive(payload: unknown): ReceiveResult {
+        const body: FailoverPushPayload =
+            payload && typeof payload === 'object' ? (payload as FailoverPushPayload) : {};
+
+        if (body.jobId !== this.jobId) {
+            return { ok: false, status: 409, error: 'job_mismatch' };
+        }
+
+        if (body.localRole !== this.role) {
+            return { ok: false, status: 409, error: 'role_mismatch' };
+        }
+
+        if (this.hostId && body.hostId !== this.hostId) {
+            return { ok: false, status: 409, error: 'host_mismatch' };
+        }
+
+        const versionTime = parseStateVersion(body.stateVersion);
+
+        if (versionTime === null || versionTime > this.now() + STATE_VERSION_FUTURE_TOLERANCE_MS) {
+            return { ok: false, status: 400, error: 'invalid_state_version' };
+        }
+
+        if (body.activeApp === undefined || (body.activeApp !== null && !isInstanceRole(body.activeApp))) {
+            return { ok: false, status: 400, error: 'invalid_active_app' };
+        }
+
+        if (body.dnsTarget !== undefined && body.dnsTarget !== null && !isInstanceRole(body.dnsTarget)) {
+            return { ok: false, status: 400, error: 'invalid_dns_target' };
+        }
+
+        const activeHostId = readOptionalText(body.activeHostId);
+
+        if (!activeHostId.ok) {
+            return { ok: false, status: 400, error: 'invalid_active_host_id' };
+        }
+
+        const reason = readOptionalText(body.reason);
+
+        if (!reason.ok) {
+            return { ok: false, status: 400, error: 'invalid_reason' };
+        }
+
+        const current = this.current;
+
+        if (current && current.source === 'agent') {
+            const currentVersionTime = parseStateVersion(current.stateVersion);
+
+            if (currentVersionTime !== null) {
+                if (versionTime < currentVersionTime) {
+                    return { ok: true, applied: false, reason: 'older_version', stateVersion: current.stateVersion };
+                }
+
+                if (versionTime === currentVersionTime) {
+                    this.markReceived();
+
+                    return { ok: true, applied: false, reason: 'heartbeat', stateVersion: current.stateVersion };
+                }
+            }
+        }
+
+        const stateVersion = body.stateVersion as string;
+
+        this.applySnapshot({
+            dnsTarget: body.dnsTarget ?? null,
+            activeApp: body.activeApp,
+            activeHostId: activeHostId.value,
+            reason: reason.value,
+            stateVersion,
+            source: 'agent'
+        });
+
+        return { ok: true, applied: true, reason: 'accepted', stateVersion };
+    }
+
+    /**
+     * Marca o estado como stale quando o último push passou da janela
+     * configurada. Não desativa a instância: a decisão é manter o último
+     * estado conhecido e apenas sinalizar a perda de sinal.
+     */
+    public checkStaleness(): boolean {
+        if (!this.current || this.lastReceivedAt === null) {
+            return this.staleState;
+        }
+
+        if (this.staleState) {
+            return true;
+        }
+
+        if (this.now() - this.lastReceivedAt <= this.staleAfterMs) {
+            return false;
+        }
+
+        this.staleState = true;
+
+        this.log.error(`No state from kami-dns for more than ${this.staleAfterMs}ms; keeping the last known state`, {
+            event: 'failover.state.stale',
+            instance_role: this.role,
+            active_app: this.current.activeApp,
+            active_host_id: this.current.activeHostId,
+            stale_after_ms: this.staleAfterMs,
+            state_version: this.current.stateVersion,
+            notifyDiscord: true
+        });
+
+        return true;
+    }
+
+    private warnMissingControlConfig(): void {
+        if (!this.controlToken) {
+            this.log.error('KAMI_DNS_CONTROL_TOKEN is not set; control pushes will be rejected', {
+                event: 'failover.control.disabled',
+                instance_role: this.role,
+                notifyDiscord: true
+            });
+        }
+
+        if (!this.hostId) {
+            this.log.warn('HOST_ID is not set; /health will not identify the host and host validation is skipped', {
+                event: 'failover.host_id.missing',
+                instance_role: this.role,
+                notifyDiscord: true
+            });
+        }
+    }
+
+    private initPassiveConsumer(): void {
+        this.log.info('kami-dns consumer is disabled outside production; derive state from the last snapshot only', {
+            event: 'failover.consumer.disabled',
+            instance_role: this.role
+        });
+
+        if (this.role !== 'primary') {
+            return;
+        }
+
+        this.current = {
+            dnsTarget: this.role,
+            activeApp: this.role,
+            activeHostId: this.hostId ?? null,
+            reason: 'non_production',
+            stateVersion: new Date(this.now()).toISOString(),
+            source: 'boot_fallback'
+        };
+        this.lastReceivedAt = this.now();
+    }
+
+    private async runBoot(): Promise<void> {
+        const deadline = this.now() + this.bootGraceMs;
+        const maxAttempts = Math.max(1, Math.ceil(this.bootGraceMs / Math.max(1, this.bootRetryMs)) + 1);
+
+        for (let attempt = 0; attempt < maxAttempts && !this.stopped; attempt++) {
+            const state = await this.fetchAgentState();
+
+            // Um push que chegou durante o GET já resolveu o boot.
+            if (this.stopped || this.stateResolvedByPush()) {
+                return;
+            }
+
+            if (state?.ready) {
+                if (state.activeApp) {
+                    this.applyBootAgentState(state);
+                    return;
+                }
+
+                // O agente respondeu, mas ainda não tem app ativa definida.
+                if (this.role === 'primary') {
+                    this.assumeAsActive('boot_no_state');
+                } else {
+                    this.log.warn(`kami-dns has no active app yet; ${this.role} stays passive`, {
+                        event: 'failover.boot.passive',
+                        instance_role: this.role,
+                        reason: 'boot_no_state',
+                        notifyDiscord: false
+                    });
+                }
+
+                return;
+            }
+
+            if (this.now() >= deadline) {
+                break;
+            }
+
+            await this.sleep(this.bootRetryMs);
+
+            if (this.stopped || this.stateResolvedByPush()) {
+                return;
+            }
+        }
+
+        if (this.stopped) {
+            return;
+        }
+
+        if (this.role === 'primary') {
+            this.assumeAsActive('boot_fallback', true);
+            return;
+        }
+
+        this.log.warn(`No state from kami-dns after ${this.bootGraceMs}ms; ${this.role} stays passive`, {
+            event: 'failover.boot.passive',
+            instance_role: this.role,
+            reason: 'boot_fallback',
+            boot_grace_ms: this.bootGraceMs,
+            notifyDiscord: true
+        });
+    }
+
+    private stateResolvedByPush(): boolean {
+        return this.current?.source === 'agent';
+    }
+
+    private startStaleTimer(): void {
+        if (process.env.NODE_ENV !== 'production' || this.staleTimer) {
+            return;
+        }
+
+        const interval = Math.max(
+            MIN_STALE_CHECK_INTERVAL_MS,
+            Math.min(Math.floor(this.staleAfterMs / 3), MAX_STALE_CHECK_INTERVAL_MS)
+        );
+
+        this.staleTimer = setInterval(() => {
+            this.checkStaleness();
+        }, interval);
+        this.staleTimer.unref?.();
+    }
+
+    private async fetchAgentState(): Promise<AgentState | null> {
+        const url = `${this.agentStateUrl}/jobs/${encodeURIComponent(this.jobId)}/state`;
+
+        try {
+            const res = await this.fetchImpl(url, {
+                method: 'GET',
+                headers: { 'Cache-Control': 'no-cache' },
+                signal: AbortSignal.timeout(this.bootRequestTimeoutMs)
+            });
+
+            if (!res?.ok) {
+                return null;
+            }
+
+            const data = (await res.json()) as { ok?: boolean; jobId?: string; state?: unknown } | null;
+
+            if (!data || typeof data !== 'object' || data.ok === false) {
+                return null;
+            }
+
+            if (data.jobId && data.jobId !== this.jobId) {
+                return null;
+            }
+
+            return this.readAgentState(data.state);
+        } catch {
+            return null;
+        }
+    }
+
+    private readAgentState(value: unknown): AgentState | null {
+        if (!value || typeof value !== 'object') {
+            return null;
+        }
+
+        const state = value as Record<string, unknown>;
+        const rawVersion = state.stateVersion;
+
+        return {
+            ready: state.ready === true,
+            dnsTarget: asRoleOrNull(state.dnsTarget),
+            activeApp: asRoleOrNull(state.activeApp),
+            activeHostId: typeof state.activeHostId === 'string' ? state.activeHostId : null,
+            reason: typeof state.reason === 'string' ? state.reason : null,
+            stateVersion:
+                parseStateVersion(rawVersion) === null ? new Date(this.now()).toISOString() : (rawVersion as string)
+        };
+    }
+
+    private applyBootAgentState(state: AgentState): void {
+        this.applySnapshot({
+            dnsTarget: state.dnsTarget,
+            activeApp: state.activeApp,
+            activeHostId: state.activeHostId,
+            reason: state.reason,
+            stateVersion: state.stateVersion,
+            source: 'agent'
+        });
+
+        this.log.info(`kami-dns state applied on boot (${state.activeApp}; ${state.reason ?? 'no reason'})`, {
+            event: 'failover.boot.applied',
+            instance_role: this.role,
+            active_app: state.activeApp,
+            active_host_id: state.activeHostId,
+            reason: state.reason,
+            state_version: state.stateVersion
+        });
+    }
+
+    private assumeAsActive(reason: string, notifyDiscord: boolean = false): void {
+        this.applySnapshot({
+            dnsTarget: this.role,
+            activeApp: this.role,
+            activeHostId: this.hostId ?? null,
+            reason,
+            stateVersion: new Date(this.now()).toISOString(),
+            source: 'boot_fallback'
+        });
+
+        this.log.warn(`Assumed as active by boot fallback (${reason})`, {
+            event: 'failover.boot.fallback',
+            instance_role: this.role,
+            active_app: this.role,
+            active_host_id: this.hostId ?? null,
+            reason,
+            notifyDiscord
+        });
+    }
+
+    private applySnapshot(next: FailoverSnapshot): void {
+        const wasActive = this.isActive();
+        const nextIsActive = next.activeApp === this.role;
+
+        this.current = next;
+        this.markReceived();
+
+        if (wasActive === nextIsActive) {
+            return;
+        }
+
+        if (nextIsActive) {
+            this.onActiveHandler(next);
+        } else {
+            this.onInactiveHandler(next);
+        }
+    }
+
+    private markReceived(): void {
+        this.lastReceivedAt = this.now();
+
+        if (!this.staleState) {
+            return;
+        }
+
+        this.staleState = false;
+
+        this.log.info('kami-dns state recovered; staleness cleared', {
+            event: 'failover.state.recovered',
+            instance_role: this.role,
+            state_version: this.stateVersion
+        });
+    }
+
+    private handleActive(snapshot: FailoverSnapshot): void {
         if (process.env.NODE_ENV === 'test') {
             return;
         }
 
-        this.logConfiguration();
-        this.initializeDns();
-
-        void this.initialize();
-        this.interval = setInterval(() => {
-            void this.decideOnTakeOver();
-        }, ms('1m'));
-    }
-
-    public stop(): void {
-        if (this.interval) {
-            clearInterval(this.interval);
-            this.interval = null;
-        }
-    }
-
-    private get dnsTarget(): DnsTarget {
-        return this.role;
-    }
-
-    private buildPeers(): FailoverPeer[] {
-        return higherPriorityRoles(this.role).map(role => ({
-            role,
-            statusUrl: role === 'primary' ? config.PRIMARY_INSTANCE_STATUS_URL : config.SECONDARY_INSTANCE_STATUS_URL,
-            apiToken: role === 'primary' ? config.PRIMARY_INSTANCE_API_TOKEN : config.SECONDARY_INSTANCE_API_TOKEN
-        }));
-    }
-
-    private logConfiguration(): void {
-        if (this.role === 'primary') {
-            logger.info('Failover role: primary (take-over disabled)', {
-                event: 'failover.config',
-                instance_role: this.role
-            });
-            return;
-        }
-
-        if (!this.automaticDnsEnabled) {
-            logger.info('Automatic DNS failover is disabled outside production; take-over is disarmed', {
-                event: 'failover.dns.disabled',
-                instance_role: this.role
-            });
-            return;
-        }
-
-        const monitored = this.peers.map(peer => peer.role).join(', ') || 'none';
-        logger.info(`Failover role: ${this.role}; monitoring: ${monitored}`, {
-            event: 'failover.config',
-            instance_role: this.role
-        });
-
-        const missing = this.peers.filter(peer => !peer.statusUrl || !peer.apiToken);
-
-        if (missing.length > 0) {
-            logger.error(
-                `Automatic failover is disabled: missing status URL/token for ${missing
-                    .map(peer => peer.role)
-                    .join(', ')}`,
-                {
-                    event: 'failover.config.missing',
-                    instance_role: this.role,
-                    notifyDiscord: true
-                }
-            );
-        }
-    }
-
-    private initializeDns(): void {
-        if (!this.failoverEnabled) {
-            return;
-        }
-
-        // A troca automática de DNS só roda em produção; o CLI (npm run dns:*) continua livre.
-        if (!this.automaticDnsEnabled) {
-            logger.info(
-                'Automatic DNS failover is disabled outside production; use "npm run dns:*" to switch manually',
-                {
-                    event: 'failover.dns.disabled',
-                    instance_role: this.role
-                }
-            );
-            return;
-        }
-
-        const targets: Partial<Record<DnsTarget, DnsRecordConfig>> = {
-            primary: {
-                type: config.CLOUDFLARE_DNS_PRIMARY_TYPE ?? 'CNAME',
-                content: config.CLOUDFLARE_DNS_PRIMARY_CONTENT ?? '',
-                proxied: config.CLOUDFLARE_DNS_PRIMARY_PROXIED ?? true
-            },
-            secondary: {
-                type: config.CLOUDFLARE_DNS_SECONDARY_TYPE ?? 'CNAME',
-                content: config.CLOUDFLARE_DNS_SECONDARY_CONTENT ?? '',
-                proxied: config.CLOUDFLARE_DNS_SECONDARY_PROXIED ?? true
-            }
-        };
-
-        if (config.CLOUDFLARE_DNS_BACKUP_CONTENT) {
-            targets.backup = {
-                type: config.CLOUDFLARE_DNS_BACKUP_TYPE ?? 'CNAME',
-                content: config.CLOUDFLARE_DNS_BACKUP_CONTENT,
-                proxied: config.CLOUDFLARE_DNS_BACKUP_PROXIED ?? true
-            };
-        }
-
-        this.dns = new CloudflareDns({
-            apiToken: config.CLOUDFLARE_API_TOKEN ?? '',
-            zoneId: config.CLOUDFLARE_ZONE_ID ?? '',
-            recordName: config.CLOUDFLARE_DNS_RECORD_NAME ?? '',
-            ttl: config.CLOUDFLARE_DNS_TTL,
-            targets
-        });
-
-        if (!this.dns.isConfigured) {
-            logger.error('Cloudflare DNS failover is not configured; automatic failover is disabled', {
-                event: 'failover.dns.config',
-                instance_role: this.role,
-                notifyDiscord: true
-            });
-            this.dns = null;
-            this.failoverEnabled = false;
-            return;
-        }
-
-        if (!this.dns.hasTarget(this.dnsTarget)) {
-            logger.error(`DNS target for "${this.dnsTarget}" is not configured; automatic failover is disabled`, {
-                event: 'failover.dns.config',
-                instance_role: this.role,
-                failover_target: this.dnsTarget,
-                notifyDiscord: true
-            });
-            this.dns = null;
-            this.failoverEnabled = false;
-        }
-    }
-
-    private async initialize(): Promise<void> {
-        if (!this.failoverEnabled) {
-            return;
-        }
-
-        try {
-            // Se o processo reiniciou no meio de um failover e o DNS já aponta
-            // para este host, reassume imediatamente em vez de esperar ~30s.
-            if (this.dns) {
-                const onlinePeers = await this.getOnlinePeers();
-                const current = await this.dns.getCurrentTarget();
-
-                if (onlinePeers.length === 0 && current === this.dnsTarget) {
-                    await this.takeOver();
-                    return;
-                }
-            }
-
-            await this.decideOnTakeOver();
-        } catch (err) {
-            logger.error(err, {
-                event: 'failover.initialization.error',
-                instance_role: this.role,
-                notifyDiscord: true
-            });
-        }
-    }
-
-    private async decideOnTakeOver(): Promise<void> {
-        if (!this.failoverEnabled || this.isChecking) {
-            return;
-        }
-
-        this.isChecking = true;
-
-        try {
-            const onlinePeers = await this.getOnlinePeers();
-            const targetPeer = this.highestOnlinePeer(onlinePeers);
-
-            if (targetPeer) {
-                if (this.handoverTarget !== targetPeer.role) {
-                    this.handoverTarget = targetPeer.role;
-                    this.handoverSuccessCount = 0;
-                }
-
-                if (this.takingOver) {
-                    this.handoverSuccessCount++;
-
-                    if (this.handoverSuccessCount >= HANDOVER_SUCCESSES_REQUIRED) {
-                        await this.handOver(targetPeer);
-                    } else {
-                        logger.info(
-                            `Higher-priority instance ${targetPeer.role} is online (${this.handoverSuccessCount}/${HANDOVER_SUCCESSES_REQUIRED}); waiting before DNS handback`,
-                            {
-                                event: 'failover.handback.waiting',
-                                instance_role: this.role,
-                                failover_target: targetPeer.role
-                            }
-                        );
-                    }
-                } else {
-                    this.handoverSuccessCount = 0;
-                    await this.reconcilePassiveDns(onlinePeers);
-                }
-
-                return;
-            }
-
-            this.handoverTarget = null;
-            this.handoverSuccessCount = 0;
-
-            if (this.takingOver) {
-                await this.ensureDns(this.dnsTarget);
-                return;
-            }
-
-            const isInternetConnected = await this.checkInternetConnection();
-
-            if (!isInternetConnected) {
-                return;
-            }
-
-            for (let attempt = 0; attempt < TAKEOVER_CHECKS_REQUIRED; attempt++) {
-                await sleep(TAKEOVER_RETRY_DELAY);
-
-                const retryOnlinePeers = await this.getOnlinePeers();
-
-                if (retryOnlinePeers.length > 0) {
-                    return;
-                }
-            }
-
-            await this.takeOver();
-        } catch (err) {
-            logger.error(err, {
-                event: 'failover.check.error',
-                instance_role: this.role,
-                notifyDiscord: true
-            });
-        } finally {
-            this.isChecking = false;
-        }
-    }
-
-    private async getOnlinePeers(): Promise<FailoverPeer[]> {
-        const statuses = await Promise.all(
-            this.peers.map(async peer => ({
-                peer,
-                online: await this.checkPeer(peer)
-            }))
-        );
-
-        return statuses.filter(status => status.online).map(status => status.peer);
-    }
-
-    private highestOnlinePeer(onlinePeers: FailoverPeer[]): FailoverPeer | null {
-        const target = pickHandbackTarget(
-            this.role,
-            onlinePeers.map(peer => peer.role)
-        );
-
-        return target ? (onlinePeers.find(peer => peer.role === target) ?? null) : null;
-    }
-
-    private async checkPeer(peer: FailoverPeer): Promise<boolean> {
-        if (!peer.statusUrl || !peer.apiToken) {
-            return false;
-        }
-
-        try {
-            const res = await fetch(peer.statusUrl, {
-                method: 'GET',
-                headers: {
-                    Authorization: peer.apiToken,
-                    'Cache-Control': 'no-cache'
-                },
-                signal: AbortSignal.timeout(STATUS_TIMEOUT)
-            });
-
-            if (res.status !== 200) {
-                return false;
-            }
-
-            let data: { instance_type?: string } | null;
-
-            try {
-                data = (await res.json()) as { instance_type?: string } | null;
-            } catch {
-                return false;
-            }
-
-            if (data?.instance_type && data.instance_type !== peer.role) {
-                return false;
-            }
-
-            return true;
-        } catch {
-            return false;
-        }
-    }
-
-    /**
-     * Um host passivo só corrige o DNS quando o alvo atual não é um peer
-     * superior saudável. Se o alvo atual é um peer superior online (mesmo que
-     * não seja o de maior prioridade), quem está ativo cuida do handback.
-     */
-    private async reconcilePassiveDns(onlinePeers: FailoverPeer[]): Promise<void> {
-        if (!this.dns || !this.dns.isConfigured || onlinePeers.length === 0) {
-            return;
-        }
-
-        const targetPeer = onlinePeers[0];
-
-        try {
-            const current = await this.dns.getCurrentTarget();
-
-            if (current === targetPeer.role) {
-                return;
-            }
-
-            if (current && onlinePeers.some(peer => peer.role === current)) {
-                return;
-            }
-
-            await this.ensureDns(targetPeer.role);
-        } catch (err) {
-            logger.error(err, {
-                event: 'failover.dns.reconcile_error',
-                instance_role: this.role,
-                notifyDiscord: true
-            });
-        }
-    }
-
-    private async ensureDns(target: DnsTarget): Promise<boolean> {
-        if (!this.dns || !this.dns.isConfigured) {
-            return false;
-        }
-
-        const isRetry = this.pendingDnsTarget === target && this.pendingDnsRetryAt > 0;
-
-        if (this.pendingDnsTarget !== target) {
-            this.pendingDnsTarget = target;
-            this.pendingDnsRetryAt = 0;
-            this.dnsRetryDelay = ms('1m');
-        }
-
-        // O backoff evita martelar a API da Cloudflare quando ela está
-        // indisponível/limitando. Nesse caso o estado ativo não é confirmado.
-        if (Date.now() < this.pendingDnsRetryAt) {
-            return false;
-        }
-
-        try {
-            const result = await this.dns.apply(target);
-            this.handleDnsResult(target, result);
-
-            if (result.ok) {
-                this.clearPendingDns();
-                return true;
-            }
-
-            this.scheduleDnsRetry(target, isRetry);
-            return false;
-        } catch (err) {
-            logger.error(err, {
-                event: 'failover.dns.error',
-                instance_role: this.role,
-                failover_target: target,
-                notifyDiscord: true
-            });
-            this.scheduleDnsRetry(target, isRetry);
-            return false;
-        }
-    }
-
-    private scheduleDnsRetry(target: DnsTarget, isRetry: boolean = false): void {
-        this.pendingDnsTarget = target;
-        this.dnsRetryDelay = isRetry ? Math.min(this.dnsRetryDelay * 2, ms('30m')) : ms('1m');
-        this.pendingDnsRetryAt = Date.now() + this.dnsRetryDelay;
-    }
-
-    private clearPendingDns(): void {
-        this.pendingDnsTarget = null;
-        this.pendingDnsRetryAt = 0;
-        this.dnsRetryDelay = ms('1m');
-    }
-
-    private handleDnsResult(target: DnsTarget, result: DnsApplyResult): void {
-        const recordName = config.CLOUDFLARE_DNS_RECORD_NAME ?? 'DNS record';
-
-        if (!result.ok) {
-            logger.error(
-                `DNS failover: failed to switch ${recordName} to ${target}: ${result.error ?? 'unknown error'}`,
-                {
-                    event: 'failover.dns.error',
-                    instance_role: this.role,
-                    failover_target: target,
-                    notifyDiscord: true
-                }
-            );
-            return;
-        }
-
-        if (result.changed) {
-            logger.logText(
-                'WARN',
-                `DNS switch: ${recordName} -> ${result.desired.content} (${target}, ${result.action})`,
-                true,
-                {
-                    event: 'failover.dns.switch',
-                    instance_role: this.role,
-                    failover_target: target,
-                    dns_changed: result.changed,
-                    action: result.action
-                }
-            );
-        }
-    }
-
-    private async checkInternetConnection(): Promise<boolean> {
-        try {
-            const res = await fetch('https://cloudflare.com/cdn-cgi/trace', {
-                method: 'GET',
-                signal: AbortSignal.timeout(STATUS_TIMEOUT)
-            });
-
-            return res.ok;
-        } catch {
-            return false;
-        }
-    }
-
-    private takeOverMessage(): string {
-        if (this.role === 'secondary') {
-            return 'Primary is offline, secondary is taking over';
-        }
-
-        return 'Primary and secondary are offline, backup is taking over';
-    }
-
-    private handOverMessage(targetPeer: FailoverPeer): string {
-        if (targetPeer.role === 'primary') {
-            return `Primary is back online, ${this.role} is handing over`;
-        }
-
-        return `Secondary is back online, ${this.role} is handing over`;
-    }
-
-    private async takeOver(): Promise<void> {
-        if (!this.failoverEnabled) {
-            return;
-        }
-
-        logger.error(this.takeOverMessage(), {
+        const isContingency = this.role !== 'primary';
+        const message = `${capitalizedRole(this.role)} is now active (kami-dns: ${snapshot.reason ?? 'unknown'})`;
+        const context = {
             event: 'failover.takeover',
             instance_role: this.role,
-            failover_target: this.dnsTarget,
-            notifyDiscord: true
-        });
+            active_app: snapshot.activeApp,
+            active_host_id: snapshot.activeHostId,
+            reason: snapshot.reason,
+            state_version: snapshot.stateVersion,
+            notifyDiscord: isContingency
+        };
 
-        // Só assumimos depois que o DNS realmente aponta para esta instância.
-        // Se a Cloudflare estiver fora, a tentativa fica pendente e o
-        // `takingOver` continua falso — evitando double-write de IRT.
-        const dnsOk = await this.ensureDns(this.dnsTarget);
-
-        if (!dnsOk) {
-            logger.warn('Takeover postponed: DNS switch is still pending', {
-                event: 'failover.takeover.pending',
-                instance_role: this.role,
-                failover_target: this.dnsTarget,
-                notifyDiscord: true
-            });
-            return;
+        if (isContingency) {
+            this.log.error(message, context);
+            void botPresence.enable(CONTINGENCY_PRESENCE).catch(error => this.reportPresenceError('enable', error));
+        } else {
+            this.log.info(message, context);
+            void botPresence.enable().catch(error => this.reportPresenceError('enable', error));
         }
 
-        this.takingOver = true;
-        this.handoverSuccessCount = 0;
-        this.handoverTarget = null;
-        void botPresence.enable({
-            status: 'dnd',
-            activities: [
-                {
-                    name: `Instabilidade Detectada`,
-                    type: ActivityType.Playing
-                }
-            ]
-        });
         botStatus.enable();
     }
 
-    private async handOver(targetPeer: FailoverPeer): Promise<void> {
-        logger.error(this.handOverMessage(targetPeer), {
-            event: 'failover.handback',
-            instance_role: this.role,
-            failover_target: targetPeer.role,
-            notifyDiscord: true
-        });
-
-        // Mantém o estado ativo (e o sync de IRT) até o DNS apontar de volta
-        // para o peer. Se a troca falhar, o próximo ciclo tenta novamente.
-        const dnsOk = await this.ensureDns(targetPeer.role);
-
-        if (!dnsOk) {
-            logger.warn('Handback postponed: DNS switch is still pending', {
-                event: 'failover.handback.pending',
-                instance_role: this.role,
-                failover_target: targetPeer.role,
-                notifyDiscord: true
-            });
+    private handleInactive(snapshot: FailoverSnapshot): void {
+        if (process.env.NODE_ENV === 'test') {
             return;
         }
 
-        this.takingOver = false;
-        this.handoverSuccessCount = 0;
-        this.handoverTarget = null;
-        void botPresence.disable();
+        this.log.error(
+            `${capitalizedRole(this.role)} is no longer active (kami-dns: ${snapshot.reason ?? 'unknown'})`,
+            {
+                event: 'failover.handback',
+                instance_role: this.role,
+                active_app: snapshot.activeApp,
+                active_host_id: snapshot.activeHostId,
+                reason: snapshot.reason,
+                state_version: snapshot.stateVersion,
+                notifyDiscord: true
+            }
+        );
+
+        void botPresence.disable().catch(error => this.reportPresenceError('disable', error));
         botStatus.disable();
+    }
+
+    private reportPresenceError(action: 'enable' | 'disable', error: unknown): void {
+        this.log.error(error, {
+            event: 'failover.presence.error',
+            instance_role: this.role,
+            action
+        });
     }
 }
 

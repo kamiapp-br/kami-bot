@@ -35,10 +35,6 @@ interface SheetRealtimeEvent {
     }>;
 }
 
-function isActiveInstance(): boolean {
-    return config.INSTANCE_TYPE === 'primary' || takeOver.takingOver;
-}
-
 function readSheetEvent(value: unknown): SheetRealtimeEvent | null {
     if (!value || typeof value !== 'object') {
         return null;
@@ -83,7 +79,7 @@ function readIrtMessages(event: SheetRealtimeEvent): IrtMessageRef[] {
 }
 
 async function syncSheetById(sheetId: number): Promise<void> {
-    if (!isActiveInstance()) {
+    if (!takeOver.isActive()) {
         return;
     }
 
@@ -127,7 +123,7 @@ async function syncSheetById(sheetId: number): Promise<void> {
 }
 
 async function reconcile(): Promise<void> {
-    if (!isActiveInstance() || isReconciling) {
+    if (!takeOver.isActive() || isReconciling) {
         return;
     }
 
@@ -193,7 +189,7 @@ function scheduleDeactivateRetry(messages: IrtMessageRef[], sheetId: number): vo
     const timer = setTimeout(() => {
         deactivateRetryTimers.delete(timer);
 
-        if (!isActiveInstance()) {
+        if (!takeOver.isActive()) {
             logger.info(`IRT deactivation for sheet ${sheetId} was not retried: the instance is still passive`, {
                 event: 'sheet.sync.deactivate_retry_skipped',
                 sheet_id: sheetId,
@@ -295,7 +291,7 @@ function connect(): void {
 
         updateCache(event);
 
-        if (isActiveInstance()) {
+        if (takeOver.isActive()) {
             void syncSheetById(event.resourceId);
         }
     });
@@ -320,7 +316,7 @@ function connect(): void {
         // Efeitos no Discord vindos de gatilho externo só podem sair da
         // instância ativa: com primary, secondary e backup no ar, as três
         // desativariam a mesma mensagem ao mesmo tempo.
-        if (!isActiveInstance()) {
+        if (!takeOver.isActive()) {
             logger.info(`Ignoring sheet.deleted deactivation on a passive instance`, {
                 event: 'sheet.sync.event_skipped',
                 sheet_id: event.resourceId,

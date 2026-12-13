@@ -1,19 +1,15 @@
 {
     "name": "kami-bot-http",
-    "version": "5.5.3",
+    "version": "5.6.0",
     "main": "server.js",
     "scripts": {
-        "start": "node dist/app.js",
+        "start": "node --env-file-if-exists=.env dist/app.js",
         "format": "npx prettier --write .",
         "test": "jest -w 16 --forceExit",
         "test:coverage": "jest -w 16 --forceExit --coverage",
         "build": "tsc && node scripts/copy-assets.js",
         "build-start": "npm run build && npm run start",
-        "build-test": "npm run build && npm run test",
-        "dns:status": "node scripts/dns-switch.js status",
-        "dns:primary": "node scripts/dns-switch.js primary",
-        "dns:secondary": "node scripts/dns-switch.js secondary",
-        "dns:backup": "node scripts/dns-switch.js backup"
+        "build-test": "npm run build && npm run test"
     },
     "keywords": [
         "rpg",
@@ -29,6 +25,9 @@
     ],
     "author": "alanfilho184",
     "license": "CC BY-NC-ND 4.0",
+    "engines": {
+        "node": ">=22.9.0"
+    },
     "description": "",
     "dependencies": {
         "@alanfilho184/kami-lru-cache": "^1.2.0",
@@ -41,7 +40,6 @@
         "discord-api-types": "^0.38.55",
         "discord-interactions": "^4.4.0",
         "discord.js": "^14.27.0",
-        "dotenv": "^16.4.5",
         "express": "^5.2.1",
         "glob": "^14.0.6",
         "luxon": "^3.7.2",

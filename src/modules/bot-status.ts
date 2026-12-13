@@ -701,8 +701,4 @@ class BotStatus {
 
 const botStatus = new BotStatus();
 
-if (process.env.NODE_ENV !== 'test' && config.INSTANCE_TYPE === 'primary') {
-    botStatus.enable();
-}
-
 export default botStatus;

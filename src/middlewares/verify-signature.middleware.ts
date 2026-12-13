@@ -6,10 +6,19 @@ import { timingSafeEqual } from 'crypto';
 /** Tolerância do timestamp da interação (mesma janela recomendada pelo Discord). */
 export const SIGNATURE_MAX_AGE_SECONDS = 300;
 
-// Rotas que não passam por autenticação: o ping é usado por health checks de
-// deploy/failover e não expõe dados. O /health/status (consulta o banco)
-// continua exigindo o API_TOKEN.
-const PUBLIC_ROUTES = new Set(['GET|/health/ping', 'HEAD|/health/ping']);
+// Rotas que NÃO usam o API_TOKEN genérico deste middleware:
+// - /health: público de propósito (liveness consultado pelo kami-dns);
+// - /internal/failover-state: autentica sozinha na rota (loopback + rejeição
+//   de proxy + Bearer KAMI_DNS_CONTROL_TOKEN), porque o agente kami-dns tem
+//   credencial própria e não deve conhecer o API_TOKEN do bot.
+const ROUTES_WITHOUT_API_TOKEN = new Set([
+    'GET|/health',
+    'GET|/health/',
+    'GET|/health/ping',
+    'HEAD|/health/ping',
+    'POST|/internal/failover-state',
+    'GET|/internal/failover-state'
+]);
 
 function tokenMatches(provided: string | undefined, expected: string | undefined): boolean {
     if (!provided || !expected) {
@@ -25,7 +34,7 @@ function tokenMatches(provided: string | undefined, expected: string | undefined
 export default function verifySignature(req: Request, res: Response, next: NextFunction) {
     const route = `${req.method}|${req.baseUrl}${req.path}`;
 
-    if (PUBLIC_ROUTES.has(route)) {
+    if (ROUTES_WITHOUT_API_TOKEN.has(route)) {
         return next();
     }
 
@@ -37,7 +46,10 @@ export default function verifySignature(req: Request, res: Response, next: NextF
         // sempre; a janela de tempo impede replay de um payload capturado.
         const timestampSeconds = Number(timestamp);
 
-        if (!Number.isFinite(timestampSeconds) || Math.abs(Date.now() / 1000 - timestampSeconds) > SIGNATURE_MAX_AGE_SECONDS) {
+        if (
+            !Number.isFinite(timestampSeconds) ||
+            Math.abs(Date.now() / 1000 - timestampSeconds) > SIGNATURE_MAX_AGE_SECONDS
+        ) {
             return res.status(401).send({ error: 'Bad request signature' });
         }
 
