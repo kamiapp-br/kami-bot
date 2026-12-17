@@ -51,6 +51,27 @@ describe('/buttonroll', () => {
         expect(buttons[1]).toEqual(expect.objectContaining({ custom_id: 'buttonRoll|2d6' }));
     });
 
+    it('remove dados repetidos preservando a ordem da primeira ocorrencia', async () => {
+        const interaction = buildCommandInteraction({
+            name: 'buttonroll',
+            options: [{ name: 'dices', type: 3, value: '1d20 | 2d6 | 1d20 | 3d6 | 2d6' }]
+        });
+
+        const res = await postCommandAndWaitReply(app, interaction);
+
+        expect(res.status).toBe(200);
+
+        const body = lastWebhookBody(mockRest);
+        expect(body.components).toHaveLength(1);
+        const buttons = body.components[0].components;
+        expect(buttons).toHaveLength(3);
+        expect(buttons.map((b) => b.custom_id)).toEqual([
+            'buttonRoll|1d20',
+            'buttonRoll|2d6',
+            'buttonRoll|3d6'
+        ]);
+    });
+
     it('rejeita mais de 25 dados', async () => {
         const tooMany = Array.from({ length: 26 }, () => '1d6').join('|');
         const interaction = buildCommandInteraction({

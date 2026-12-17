@@ -75,7 +75,8 @@ export default {
             });
         }
 
-        let actionRowsCount = Math.ceil(dices.length / 5);
+        const uniqueDices: string[] = [...new Set(dices as string[])];
+        let actionRowsCount = Math.ceil(uniqueDices.length / 5);
         let actionRows: any[] = [];
 
         for (let i = 0; i < actionRowsCount; i++) {
@@ -83,12 +84,12 @@ export default {
 
             for (let j = 0; j < 5; j++) {
                 let index = i * 5 + j;
-                if (index >= dices.length) break;
+                if (index >= uniqueDices.length) break;
 
                 buttons.push(
                     new ButtonBuilder()
-                        .setCustomId(`buttonRoll|${dices[index]}`)
-                        .setLabel(dices[index])
+                        .setCustomId(`buttonRoll|${uniqueDices[index]}`)
+                        .setLabel(uniqueDices[index])
                         .setStyle(ButtonStyle.Primary)
                 );
             }
