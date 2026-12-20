@@ -61,7 +61,11 @@ export function isMissingIrtMessageError(error: unknown): boolean {
     return code === 10003 || code === 10008 || code === 404 || status === 404;
 }
 
-/** Erros permanentes que não vão se resolver em uma nova tentativa. */
+/**
+ * Erros permanentes (falta de existência/acesso) que não vão se resolver em
+ * uma nova tentativa. 400/50035 ficam de fora: pedido inválido não some ao
+ * re-tentar, mas também não prova que o vínculo morreu (pode ser bug/limite).
+ */
 export function isPermanentIrtError(error: unknown): boolean {
     const code = readErrorCode(error);
     const status = readErrorStatus(error);
@@ -72,11 +76,90 @@ export function isPermanentIrtError(error: unknown): boolean {
         code === 50001 ||
         code === 403 ||
         code === 404 ||
-        code === 400 ||
         status === 403 ||
-        status === 404 ||
-        status === 400
+        status === 404
     );
+}
+
+function readErrorText(error: unknown): string {
+    if (!error) {
+        return '';
+    }
+
+    if (typeof error === 'string') {
+        return error;
+    }
+
+    if (typeof error !== 'object') {
+        return String(error);
+    }
+
+    const candidate = error as {
+        message?: unknown;
+        rawError?: { message?: unknown; errors?: unknown };
+        errors?: unknown;
+    };
+    const parts: string[] = [];
+
+    if (typeof candidate.message === 'string') {
+        parts.push(candidate.message);
+    }
+
+    if (candidate.rawError && typeof candidate.rawError === 'object') {
+        if (typeof candidate.rawError.message === 'string') {
+            parts.push(candidate.rawError.message);
+        }
+
+        if (candidate.rawError.errors !== undefined) {
+            try {
+                parts.push(JSON.stringify(candidate.rawError.errors));
+            } catch {
+                // ignora payload não serializável
+            }
+        }
+    }
+
+    if (candidate.errors !== undefined) {
+        try {
+            parts.push(JSON.stringify(candidate.errors));
+        } catch {
+            // ignora payload não serializável
+        }
+    }
+
+    return parts.join(' ');
+}
+
+const DISCORD_PAYLOAD_LIMIT_PATTERN =
+    /must be \d+ or fewer|fewer in length|fewer than \d+|too long|max(imum)? length|exceeds? .*limit|(embed|field)s?[^.]{0,80}(must be|fewer|too long|max(imum)?|limit|length|size|characters)/i;
+
+/**
+ * O Discord recusou o payload por limite de embed/field/tamanho (status 400
+ * ou code 50035 com mensagem de limite). É limite real da plataforma, não um
+ * erro transitório nem necessariamente um bug do renderer.
+ */
+export function isDiscordPayloadLimitError(error: unknown): boolean {
+    const code = readErrorCode(error);
+    const status = readErrorStatus(error);
+
+    if (status !== 400 && code !== 50035) {
+        return false;
+    }
+
+    return DISCORD_PAYLOAD_LIMIT_PATTERN.test(readErrorText(error));
+}
+
+/** Lê o limite numérico da mensagem do Discord (ex.: "Must be 6000 or fewer"). */
+export function readDiscordPayloadLimit(error: unknown): number | null {
+    const match = /must be (\d+) or fewer/i.exec(readErrorText(error));
+
+    if (!match) {
+        return null;
+    }
+
+    const limit = Number(match[1]);
+
+    return Number.isFinite(limit) ? limit : null;
 }
 
 function messageRoute(channelId: string, messageId: string): `/${string}` {

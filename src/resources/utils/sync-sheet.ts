@@ -6,7 +6,7 @@ import UserController from '../../controllers/user.controller';
 import db from '../../configs/database';
 import logger from '../../configs/logger';
 import { Available_Languages } from '../../types/enums';
-import { deactivateIrtSheets, isPermanentIrtError } from './irt';
+import { deactivateIrtSheets, isDiscordPayloadLimitError, isPermanentIrtError, readDiscordPayloadLimit } from './irt';
 
 export interface SyncSheetResult {
     updated: number;
@@ -43,7 +43,16 @@ function withConcurrencySlot<T>(task: () => Promise<T>): Promise<T> {
     });
 }
 
-async function registerPermanentFailure(irtSheet: Irt_Sheet, sheetId: number): Promise<void> {
+async function registerPermanentFailure(
+    irtSheet: Irt_Sheet,
+    sheetId: number,
+    context: { sheetName?: string; sheetOwnerId?: number } = {}
+): Promise<void> {
+    const logContext = {
+        sheet_id: sheetId,
+        sheet_name: context.sheetName,
+        sheet_owner_id: context.sheetOwnerId
+    };
     const rows = await db.$queryRaw<Array<{ sync_failures: number }>>`
         UPDATE irt_sheets
         SET sync_failures = sync_failures + 1
@@ -55,7 +64,7 @@ async function registerPermanentFailure(irtSheet: Irt_Sheet, sheetId: number): P
     if (!row) {
         logger.warn(
             `IRT message ${irtSheet.msg_id} (sheet ${sheetId}) failed permanently and the link no longer exists.`,
-            { event: 'sheet.sync.link_missing', sheet_id: sheetId }
+            { event: 'sheet.sync.link_missing', ...logContext }
         );
         return;
     }
@@ -65,7 +74,7 @@ async function registerPermanentFailure(irtSheet: Irt_Sheet, sheetId: number): P
     if (failures < MAX_IRT_SYNC_FAILURES) {
         logger.warn(
             `IRT message ${irtSheet.msg_id} (sheet ${sheetId}) failed permanently; failure ${failures}/${MAX_IRT_SYNC_FAILURES}.`,
-            { event: 'sheet.sync.message_missing', sheet_id: sheetId, sync_failures: failures }
+            { event: 'sheet.sync.message_missing', ...logContext, sync_failures: failures }
         );
         return;
     }
@@ -85,10 +94,73 @@ async function registerPermanentFailure(irtSheet: Irt_Sheet, sheetId: number): P
             : `IRT message ${irtSheet.msg_id} (sheet ${sheetId}) reached ${failures} failures but the link was kept (the counter was reset by a successful sync, or the link no longer exists).`,
         {
             event: removed > 0 ? 'sheet.sync.link_removed' : 'sheet.sync.link_kept',
-            sheet_id: sheetId,
+            ...logContext,
             sync_failures: failures
         }
     );
+}
+
+function describeSheet(sheet: Sheet): string {
+    return `Sheet "${sheet.sheet_name}" (id ${sheet.id}, owner ${sheet.user_id})`;
+}
+
+/**
+ * Relê os vínculos atuais antes de desativar: a lista carregada no início do
+ * sync pode ter ficado stale (vínculo removido/criado no meio). Se a releitura
+ * falhar, usa a lista inicial como fallback.
+ */
+async function refreshIrtSheets(
+    sheet: Sheet,
+    fallback: Irt_Sheet[],
+    language: Available_Languages
+): Promise<Irt_Sheet[]> {
+    try {
+        return (await SheetController.getIrtSheetBySheetId(sheet.id)) ?? [];
+    } catch (err) {
+        logger.error(err, {
+            event: 'sheet.sync.link_refresh_failed',
+            sheet_id: sheet.id,
+            sheet_name: sheet.sheet_name,
+            sheet_owner_id: sheet.user_id,
+            language
+        });
+
+        return fallback;
+    }
+}
+
+/**
+ * Desativa os vínculos atuais com o aviso de ficha complexa. Uma falha de
+ * banco/controller não pode esconder o caso de limite real: retorna
+ * `failed: true` para o chamador logar `sheet.render.too_complex` mesmo assim.
+ */
+async function deactivateCurrentIrtSheets(
+    sheet: Sheet,
+    fallback: Irt_Sheet[],
+    language: Available_Languages,
+    content: string
+): Promise<{ deactivated: number; failed: boolean }> {
+    const current = await refreshIrtSheets(sheet, fallback, language);
+
+    if (current.length === 0) {
+        return { deactivated: 0, failed: false };
+    }
+
+    try {
+        const deactivated = await deactivateIrtSheets(current, { content });
+
+        return { deactivated, failed: false };
+    } catch (err) {
+        logger.error(err, {
+            event: 'sheet.sync.deactivate_failed',
+            sheet_id: sheet.id,
+            sheet_name: sheet.sheet_name,
+            sheet_owner_id: sheet.user_id,
+            language
+        });
+
+        return { deactivated: 0, failed: true };
+    }
 }
 
 function isPending(
@@ -112,6 +184,15 @@ async function syncSheetNow(data: {
     user?: User & User_Config;
 }): Promise<SyncSheetResult> {
     try {
+        // Sem vínculo IRT não há o que sincronizar: não renderiza nem loga.
+        // Um vínculo criado depois desta leitura entra no próximo evento do
+        // site/reconciliação (a fila por ficha evita corrida de PATCHs).
+        const irtSheets = (await SheetController.getIrtSheetBySheetId(data.sheet.id)) ?? [];
+
+        if (irtSheets.length === 0) {
+            return { updated: 0, failed: 0, skipped: true };
+        }
+
         let language: Available_Languages | null = null;
         let user: (User & User_Config) | null = null;
 
@@ -132,6 +213,7 @@ async function syncSheetNow(data: {
                     {
                         event: 'sheet.sync.user_missing',
                         sheet_id: data.sheet.id,
+                        sheet_name: data.sheet.sheet_name,
                         sheet_owner_id: data.sheet.user_id
                     }
                 );
@@ -147,62 +229,96 @@ async function syncSheetNow(data: {
         }
 
         let embeds;
+        let limitations: { truncated: boolean; reasons: string[]; totalLength: number } | null = null;
 
         try {
             const render = createSheetRender({ ...data.sheet, user }, language);
 
             embeds = render.embeds;
-
-            if (render.limitations.truncated) {
-                logger.info('Sheet render is limited on Discord.', {
-                    event: 'sheet.render.limited',
-                    sheet_id: data.sheet.id,
-                    count: render.limitations.reasons.length,
-                    total_length: render.limitations.totalLength
-                });
-            }
+            limitations = render.limitations;
         } catch (err) {
             if (err instanceof SheetTooComplexError) {
-                const irtSheets = (await SheetController.getIrtSheetBySheetId(data.sheet.id)) ?? [];
                 const content = buildSheetTooComplexContent({ ...data.sheet, user }, language, err);
+                const { deactivated, failed: deactivateFailed } = await deactivateCurrentIrtSheets(
+                    data.sheet,
+                    irtSheets,
+                    language,
+                    content
+                );
+                const detail =
+                    err.details?.count !== undefined && err.details?.limit !== undefined
+                        ? `, ${err.details.count}/${err.details.limit}`
+                        : '';
+                const deactivationNote = deactivateFailed
+                    ? '; failed to deactivate IRT links.'
+                    : deactivated > 0
+                      ? `; ${deactivated} IRT link(s) deactivated.`
+                      : '.';
 
-                if (irtSheets.length > 0) {
-                    await deactivateIrtSheets(irtSheets, { content });
-                }
-
-                logger.warn('Sheet is too complex for Discord; IRT deactivated.', {
-                    event: 'sheet.render.too_complex',
-                    sheet_id: data.sheet.id,
-                    reason: err.reason,
-                    count: err.details?.count,
-                    limit: err.details?.limit,
-                    deactivated: irtSheets.length
-                });
+                logger.warn(
+                    `${describeSheet(data.sheet)} is too complex for Discord (${err.reason}${detail})${deactivationNote}`,
+                    {
+                        event: 'sheet.render.too_complex',
+                        sheet_id: data.sheet.id,
+                        sheet_name: data.sheet.sheet_name,
+                        sheet_owner_id: data.sheet.user_id,
+                        language,
+                        reason: err.reason,
+                        count: err.details?.count,
+                        limit: err.details?.limit,
+                        section: err.details?.section,
+                        attribute: err.details?.attribute,
+                        deactivated
+                    }
+                );
 
                 return {
                     updated: 0,
-                    failed: 0,
-                    skipped: irtSheets.length === 0,
-                    deactivated: irtSheets.length
+                    failed: deactivateFailed ? 1 : 0,
+                    skipped: false,
+                    deactivated
                 };
             }
 
-            throw err;
+            logger.error(err, {
+                event: 'sheet.render.error',
+                sheet_id: data.sheet.id,
+                sheet_name: data.sheet.sheet_name,
+                sheet_owner_id: data.sheet.user_id,
+                language
+            });
+
+            return { updated: 0, failed: 1, skipped: false };
         }
 
-        const irtSheets = await SheetController.getIrtSheetBySheetId(data.sheet.id);
         const markers = await db.$queryRaw<Array<{ id: number; last_synced_at: Date | string | null }>>`
             SELECT id, last_synced_at
             FROM irt_sheets
             WHERE sheet_id = ${data.sheet.id}
         `;
         const markerById = new Map(markers.map(marker => [marker.id, marker]));
-        const pending = (irtSheets ?? []).filter(irtSheet =>
+        const pending = irtSheets.filter(irtSheet =>
             isPending(irtSheet, markerById.get(irtSheet.id), data.sheet.last_use)
         );
 
         if (pending.length === 0) {
             return { updated: 0, failed: 0, skipped: true };
+        }
+
+        if (limitations?.truncated) {
+            logger.info(
+                `${describeSheet(data.sheet)} rendered with limitations on Discord: ${limitations.reasons.join('; ')}`,
+                {
+                    event: 'sheet.render.limited',
+                    sheet_id: data.sheet.id,
+                    sheet_name: data.sheet.sheet_name,
+                    sheet_owner_id: data.sheet.user_id,
+                    language,
+                    reasons: limitations.reasons,
+                    count: limitations.reasons.length,
+                    total_length: limitations.totalLength
+                }
+            );
         }
 
         let updated = 0;
@@ -230,21 +346,75 @@ async function syncSheetNow(data: {
 
                 updated += 1;
             } catch (err) {
+                if (isDiscordPayloadLimitError(err)) {
+                    // Limite real de payload do Discord: trata como ficha
+                    // complexa (desativa vínculos com aviso), sem entrada no
+                    // contador de 5 falhas.
+                    const limit = readDiscordPayloadLimit(err);
+                    const payloadError = new SheetTooComplexError(
+                        'embeds',
+                        'Discord rejected the sheet payload because of its limits',
+                        limit !== null ? { limit } : undefined
+                    );
+                    const content = buildSheetTooComplexContent({ ...data.sheet, user }, language, payloadError);
+                    const { deactivated, failed: deactivateFailed } = await deactivateCurrentIrtSheets(
+                        data.sheet,
+                        irtSheets,
+                        language,
+                        content
+                    );
+                    const deactivationNote = deactivateFailed
+                        ? '; failed to deactivate IRT links.'
+                        : deactivated > 0
+                          ? `; ${deactivated} IRT link(s) deactivated.`
+                          : '.';
+
+                    logger.warn(
+                        `${describeSheet(data.sheet)} hit a Discord payload limit (${limit ?? 'unknown'})${deactivationNote}`,
+                        {
+                            event: 'sheet.render.too_complex',
+                            sheet_id: data.sheet.id,
+                            sheet_name: data.sheet.sheet_name,
+                            sheet_owner_id: data.sheet.user_id,
+                            language,
+                            reason: 'api-limit',
+                            limit: limit ?? undefined,
+                            deactivated
+                        }
+                    );
+
+                    return {
+                        updated,
+                        failed: failed + (deactivateFailed ? 1 : 0),
+                        skipped: false,
+                        deactivated
+                    };
+                }
+
                 failed += 1;
                 logger.error(err, {
                     event: 'sheet.sync.message_failed',
                     sheet_id: data.sheet.id,
+                    sheet_name: data.sheet.sheet_name,
+                    sheet_owner_id: data.sheet.user_id,
+                    language,
                     channel_id: String(irtSheet.channel_id),
+                    msg_id: String(irtSheet.msg_id),
                     sync_failures: failed
                 });
 
                 if (isPermanentIrtError(err)) {
                     try {
-                        await registerPermanentFailure(irtSheet, data.sheet.id);
+                        await registerPermanentFailure(irtSheet, data.sheet.id, {
+                            sheetName: data.sheet.sheet_name,
+                            sheetOwnerId: data.sheet.user_id
+                        });
                     } catch (failureError) {
                         logger.error(failureError, {
                             event: 'sheet.sync.failure_record_failed',
-                            sheet_id: data.sheet.id
+                            sheet_id: data.sheet.id,
+                            sheet_name: data.sheet.sheet_name,
+                            sheet_owner_id: data.sheet.user_id
                         });
                     }
                 }
@@ -257,7 +427,12 @@ async function syncSheetNow(data: {
 
         return { updated, failed, skipped: false };
     } catch (err) {
-        logger.error(err, { event: 'sheet.sync.error', sheet_id: data.sheet.id });
+        logger.error(err, {
+            event: 'sheet.sync.error',
+            sheet_id: data.sheet.id,
+            sheet_name: data.sheet.sheet_name,
+            sheet_owner_id: data.sheet.user_id
+        });
         return { updated: 0, failed: 1, skipped: false };
     }
 }
@@ -287,7 +462,12 @@ export default function syncSheet(data: {
         .catch(err => {
             // Rede de segurança: a sincronização nunca pode deixar uma
             // rejeição solta para o chamador (que a ignora) nem sumir do log.
-            logger.error(err, { event: 'sheet.sync.error', sheet_id: sheetId });
+            logger.error(err, {
+                event: 'sheet.sync.error',
+                sheet_id: sheetId,
+                sheet_name: data.sheet.sheet_name,
+                sheet_owner_id: data.sheet.user_id
+            });
 
             return {
                 updated: 0,

@@ -9,6 +9,7 @@ const app = appModule.default;
 const { ready } = appModule;
 const rest = require('../../../src/configs/rest').default;
 const db = require('../../../src/configs/database').default;
+const logger = require('../../../src/configs/logger').default;
 const sheetNameCache = require('../../../src/resources/cache/sheet-name.cache').default;
 const {
     fakeSheetRow,
@@ -106,7 +107,7 @@ describe('/sheet_send', () => {
         );
     });
 
-    it('mantém o botão de link no aviso de ficha complexa', async () => {
+    it('mantém o botão de link quando a ficha é limitada por excesso de campos', async () => {
         const attributes = Array.from({ length: 26 }, (_, index) => ({
             name: `Atributo ${index}`,
             value: 'valor',
@@ -133,6 +134,8 @@ describe('/sheet_send', () => {
         const body = lastWebhookBody(mockRest);
         const buttons = (body.components ?? []).flatMap(row => row.components ?? []);
 
+        expect(body.content ?? '').not.toContain('complexa demais');
+        expect(body.embeds?.length).toBeGreaterThan(0);
         expect(buttons).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({
@@ -505,7 +508,7 @@ describe('/sheet_send', () => {
         expect(lastWebhookBody(mockRest).embeds?.length).toBeGreaterThan(0);
     });
 
-    it('não envia ficha complexa e encaminha para o site', async () => {
+    it('excesso de campos degrada para exibição limitada em vez de recusar a ficha', async () => {
         const attributes = Array.from({ length: 26 }, (_, index) => ({
             name: `Atributo ${index}`,
             value: 'valor',
@@ -538,12 +541,18 @@ describe('/sheet_send', () => {
             })
         );
 
+        const body = lastWebhookBody(mockRest);
+        const embed = body.embeds?.[0];
+
         expect(mockDb.irt_sheets.create).not.toHaveBeenCalled();
-        expect(lastWebhookBody(mockRest).content).toContain('complexa demais');
-        expect(lastWebhookBody(mockRest).content).toContain('kamiapp.com.br');
+        expect(body.embeds?.length).toBeGreaterThan(0);
+        expect(body.content).toBeUndefined();
+        expect(embed.fields.length).toBeLessThanOrEqual(25);
+        expect(embed.fields.map(field => field.name)).toContain('Exibição limitada no Discord');
+        expect(JSON.stringify(embed.fields)).toContain('campo(s) foram omitidos');
     });
 
-    it('atributo com overflow gera embed de erro sem quebrar', async () => {
+    it('atributo com nome acima de 256 vira limitação específica sem gerar campo inválido', async () => {
         mockDb.sheets.findFirst.mockResolvedValue(
             fakeSheetRow({
                 id: 10,
@@ -570,7 +579,17 @@ describe('/sheet_send', () => {
         );
 
         expect(res.status).toBe(200);
-        expect(lastWebhookBody(mockRest).embeds?.length).toBeGreaterThan(0);
+        const body = lastWebhookBody(mockRest);
+        const embed = body.embeds?.[0];
+
+        expect(body.content ?? '').not.toContain('complexa demais');
+        expect(embed).toBeDefined();
+        expect(embed.fields.map(field => field.name)).not.toContain('x'.repeat(300));
+        expect(embed.fields.map(field => field.name)).toContain('Exibição limitada no Discord');
+        const limited = embed.fields.find(field => field.name === 'Exibição limitada no Discord');
+        expect(limited.value).toContain(
+            'O nome do atributo na posição 0 ultrapassou o limite de 256 caracteres que o Discord permite'
+        );
     });
 
     it('autocomplete de sheet_name sugere nomes do cache', async () => {
@@ -1258,53 +1277,46 @@ describe('/sheet_send', () => {
         );
     });
 
-    it.each([
-        [
-            'título de seção',
-            { name: 'x'.repeat(257), position: 0, type: 0, attributes: [] },
-            'title',
-            257,
-            256
-        ],
-        [
-            'descrição',
-            {
-                name: 'Descrição',
-                position: 0,
-                type: 1,
-                attributes: [{ name: 'Texto', value: 'x'.repeat(4097), position: 0, type: 0 }]
-            },
-            'description',
-            4097,
-            4096
-        ]
-    ])('pré-valida %s com motivo e contagem real', (_label, section, reason, count, limit) => {
+    it('título de seção longo é cortado no limite e registra limitação', () => {
         const sheet = fakeSheetRow({
             user: fakeUserRow({ id: 1, email: null, password: null, has_site_account: false }),
-            attributes: { sections: [section] }
+            attributes: { sections: [{ name: 'x'.repeat(257), position: 0, type: 0, attributes: [] }] }
         });
 
-        let error = null;
+        const render = createSheetRender(sheet, 'pt-br');
+        const embed = render.embeds[0].toJSON();
 
-        try {
-            createSheetRender(sheet, 'pt-br');
-        } catch (err) {
-            error = err;
-        }
-
-        expect(error).toBeInstanceOf(SheetTooComplexError);
-        expect(error.reason).toBe(reason);
-        expect(error.details).toEqual({ count, limit });
-
-        const content = buildSheetTooComplexContent(sheet, 'pt-br', error);
-
-        expect(content).toContain(`${count}`);
-        expect(content).toContain(`${limit}`);
-        expect(content).not.toContain('$count$');
-        expect(content).not.toContain('$limit$');
+        expect(embed.title.length).toBeLessThanOrEqual(256);
+        expect(embed.title.endsWith('…')).toBe(true);
+        expect(render.limitations.truncated).toBe(true);
+        expect(render.limitations.reasons).toContain('O título foi reduzido para caber no Discord.');
     });
 
-    it('pré-valida author do cabeçalho com motivo e contagem real', () => {
+    it('descrição longa é cortada no limite e registra limitação', () => {
+        const sheet = fakeSheetRow({
+            user: fakeUserRow({ id: 1, email: null, password: null, has_site_account: false }),
+            attributes: {
+                sections: [
+                    {
+                        name: 'Descrição',
+                        position: 0,
+                        type: 1,
+                        attributes: [{ name: 'Texto', value: 'x'.repeat(4097), position: 0, type: 0 }]
+                    }
+                ]
+            }
+        });
+
+        const render = createSheetRender(sheet, 'pt-br');
+        const embed = render.embeds[0].toJSON();
+
+        expect(embed.description.length).toBeLessThanOrEqual(4096);
+        expect(embed.description.endsWith('…')).toBe(true);
+        expect(render.limitations.truncated).toBe(true);
+        expect(render.limitations.reasons).toContain('A descrição foi reduzida para caber no Discord.');
+    });
+
+    it('author do cabeçalho longo é cortado no limite e registra limitação', () => {
         const longAuthor = 'a'.repeat(257);
         const sheet = fakeSheetRow({
             id: 10,
@@ -1326,22 +1338,13 @@ describe('/sheet_send', () => {
             }
         });
 
-        let error = null;
+        const render = createSheetRender(sheet, 'pt-br');
+        const embed = render.embeds[0].toJSON();
 
-        try {
-            createSheetRender(sheet, 'pt-br');
-        } catch (err) {
-            error = err;
-        }
-
-        expect(error).toBeInstanceOf(SheetTooComplexError);
-        expect(error.reason).toBe('author');
-        expect(error.details).toEqual({ count: 257, limit: 256 });
-
-        const content = buildSheetTooComplexContent(sheet, 'pt-br', error);
-
-        expect(content).toContain('257');
-        expect(content).toContain('256');
+        expect(embed.author.name.length).toBeLessThanOrEqual(256);
+        expect(embed.author.name.endsWith('…')).toBe(true);
+        expect(render.limitations.truncated).toBe(true);
+        expect(render.limitations.reasons).toContain('O autor foi reduzido para caber no Discord.');
     });
 
     it('status com item único maior que 1024 corta e registra limitação', () => {
@@ -1379,7 +1382,7 @@ describe('/sheet_send', () => {
         expect(field.value).toContain('…');
     });
 
-    it('SheetTooComplexError informa motivo, detalhes e link no conteúdo', () => {
+    it('campos excedentes são omitidos e contados sem lançar SheetTooComplexError', () => {
         const attributes = Array.from({ length: 26 }, (_, index) => ({
             name: `Atributo ${index}`,
             value: 'valor',
@@ -1393,6 +1396,320 @@ describe('/sheet_send', () => {
             }
         });
 
+        const render = createSheetRender(sheet, 'pt-br');
+        const embed = render.embeds[0].toJSON();
+
+        expect(embed.fields.length).toBe(25);
+        expect(embed.fields.map(field => field.name)).toContain('Exibição limitada no Discord');
+        expect(render.limitations.truncated).toBe(true);
+        expect(render.limitations.reasons).toContain('2 campo(s) foram omitidos para caber no Discord.');
+    });
+
+    it('orçamento global de chars limita todos os embeds dentro dos limites do Discord', () => {
+        const sections = Array.from({ length: 8 }, (_, sectionIndex) => ({
+            name: `Seção ${sectionIndex}`,
+            position: sectionIndex,
+            type: 0,
+            attributes: Array.from({ length: 4 }, (_, attributeIndex) => ({
+                name: `Atributo ${sectionIndex}-${attributeIndex}`,
+                value: 'x'.repeat(900),
+                position: attributeIndex,
+                type: 0
+            }))
+        }));
+        const sheet = fakeSheetRow({
+            user: fakeUserRow({ id: 1, email: null, password: null, has_site_account: false }),
+            attributes: { sections }
+        });
+
+        const render = createSheetRender(sheet, 'pt-br');
+        const embeds = render.embeds.map(embed => embed.toJSON());
+        let total = 0;
+
+        expect(embeds.length).toBeGreaterThan(0);
+        expect(embeds.length).toBeLessThanOrEqual(10);
+
+        for (const embed of embeds) {
+            expect((embed.fields ?? []).length).toBeLessThanOrEqual(25);
+            expect((embed.title ?? '').length).toBeLessThanOrEqual(256);
+            expect((embed.description ?? '').length).toBeLessThanOrEqual(4096);
+            expect((embed.author?.name ?? '').length).toBeLessThanOrEqual(256);
+
+            total +=
+                (embed.title ?? '').length +
+                (embed.description ?? '').length +
+                (embed.author?.name ?? '').length +
+                (embed.footer?.text ?? '').length;
+
+            for (const field of embed.fields ?? []) {
+                expect(field.name.length).toBeLessThanOrEqual(256);
+                expect(field.value.length).toBeLessThanOrEqual(1024);
+                expect(field.name.length).toBeGreaterThan(0);
+                expect(field.value.length).toBeGreaterThan(0);
+                total += field.name.length + field.value.length;
+            }
+        }
+
+        expect(total).toBeLessThanOrEqual(6000);
+        expect(render.limitations.totalLength).toBe(total);
+        expect(render.limitations.truncated).toBe(true);
+        expect(render.limitations.reasons.length).toBeGreaterThan(0);
+    });
+
+    it('ficha gigante com todos os tipos nunca lança e respeita todos os limites do Discord', () => {
+        const bigImage = (index) => `https://exemplo.com/imagem-muito-longa-${index}.png`;
+        const statusItems = Array.from({ length: 60 }, (_, index) => ({
+            id: `status-${index}`,
+            name: `Condição ${index} ${'s'.repeat(80)}`,
+            color: '#ff0000',
+            blink: false,
+            active: index % 2 === 0
+        }));
+        const galleryImages = Array.from({ length: 60 }, (_, index) => ({
+            name: `Imagem ${index} ${'g'.repeat(80)}`,
+            value: bigImage(index),
+            position: index,
+            type: 2
+        }));
+        const skillRows = Array.from({ length: 200 }, (_, index) => [
+            `Perícia ${index} ${'t'.repeat(70)}`,
+            `+${index}`
+        ]);
+        const standardAttributes = Array.from({ length: 140 }, (_, index) => {
+            if (index % 7 === 0) {
+                return {
+                    name: `Lista ${index}`,
+                    position: index,
+                    type: 3,
+                    value: {
+                        items: Array.from({ length: 120 }, (_, itemIndex) => ({
+                            name: `Item ${index}-${itemIndex} ${'i'.repeat(60)}`,
+                            quantity: itemIndex
+                        }))
+                    }
+                };
+            }
+            if (index % 7 === 1) {
+                return { name: `Longo ${index}`, position: index, type: 0, value: 'v'.repeat(1200) };
+            }
+            if (index % 7 === 2) {
+                return { name: `Inválido ${index}`, position: index, type: 1, value: 'não-numero' };
+            }
+            if (index % 7 === 3) {
+                return { name: `Barra ${index}`, position: index, type: 4, value: { actual: 5, max: 10 } };
+            }
+            if (index % 7 === 4) {
+                return { name: `Imagem ${index}`, position: index, type: 2, value: bigImage(index) };
+            }
+            if (index % 7 === 5) {
+                return { name: `Desconhecido ${index}`, position: index, type: 42, value: 'x' };
+            }
+            return { name: `Texto ${index} ${'n'.repeat(260)}`, position: index, type: 0, value: 'ok' };
+        });
+        const sheet = fakeSheetRow({
+            id: 10,
+            user_id: 1,
+            sheet_name: 'Ficha Gigante',
+            user: fakeUserRow({ id: 1, email: null, password: null, has_site_account: false }),
+            sheet_layout: {
+                sections: {
+                    Gigante: { columns: 12, header: { title: 'Nome', subtitle: 'Resumo', image: 'Retrato' }, attributes: {} }
+                }
+            },
+            attributes: {
+                sections: [
+                    {
+                        name: 'Gigante',
+                        position: 0,
+                        type: 2,
+                        attributes: [
+                            { name: 'Nome', value: 'A'.repeat(500), position: 0, type: 0 },
+                            { name: 'Resumo', value: 'B'.repeat(6000), position: 1, type: 0 },
+                            { name: 'Retrato', value: bigImage(0), position: 2, type: 2 }
+                        ]
+                    },
+                    {
+                        name: 'Descrição',
+                        position: 1,
+                        type: 1,
+                        attributes: [{ name: 'Texto', value: 'C'.repeat(10000), position: 0, type: 0 }]
+                    },
+                    {
+                        name: 'Condição',
+                        position: 2,
+                        type: 3,
+                        attributes: [{ name: 'Estado', position: 0, type: 5, value: { items: statusItems } }]
+                    },
+                    { name: 'Galeria', position: 3, type: 4, attributes: galleryImages },
+                    {
+                        name: 'Tabela Larga',
+                        position: 4,
+                        type: 5,
+                        attributes: [
+                            {
+                                name: 'Tabela',
+                                position: 0,
+                                type: 6,
+                                value: {
+                                    columns: ['A', 'B', 'C', 'D', 'E', 'F'],
+                                    rows: [['1', '2', '3', '4', '5', '6']]
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        name: 'Tabela Alta',
+                        position: 5,
+                        type: 5,
+                        attributes: [
+                            {
+                                name: 'Tabela',
+                                position: 0,
+                                type: 6,
+                                value: { columns: ['Perícia', 'Bônus'], rows: skillRows }
+                            }
+                        ]
+                    },
+                    {
+                        name: 'Muitos Atributos',
+                        position: 6,
+                        type: 0,
+                        attributes: standardAttributes
+                    },
+                    {
+                        name: 'Seção Extra 1',
+                        position: 7,
+                        type: 0,
+                        attributes: [{ name: 'Extra', value: 'x'.repeat(900), position: 0, type: 0 }]
+                    },
+                    {
+                        name: 'Seção Extra 2',
+                        position: 8,
+                        type: 0,
+                        attributes: [{ name: 'Extra', value: 'y'.repeat(900), position: 0, type: 0 }]
+                    },
+                    {
+                        name: 'Seção Extra 3',
+                        position: 9,
+                        type: 0,
+                        attributes: [{ name: 'Extra', value: 'z'.repeat(900), position: 0, type: 0 }]
+                    },
+                    {
+                        name: 'Seção Extra 4',
+                        position: 10,
+                        type: 99,
+                        attributes: [{ name: 'Extra', value: 'w'.repeat(900), position: 0, type: 42 }]
+                    }
+                ]
+            }
+        });
+
+        const render = createSheetRender(sheet, 'pt-br');
+        const embeds = render.embeds.map(embed => embed.toJSON());
+        let total = 0;
+
+        expect(embeds.length).toBeGreaterThan(0);
+        expect(embeds.length).toBeLessThanOrEqual(10);
+
+        for (const embed of embeds) {
+            const fields = embed.fields ?? [];
+
+            expect(fields.length).toBeLessThanOrEqual(25);
+            expect((embed.title ?? '').length).toBeLessThanOrEqual(256);
+            expect((embed.description ?? '').length).toBeLessThanOrEqual(4096);
+            expect((embed.author?.name ?? '').length).toBeLessThanOrEqual(256);
+            expect((embed.footer?.text ?? '').length).toBeLessThanOrEqual(2048);
+
+            total +=
+                (embed.title ?? '').length +
+                (embed.description ?? '').length +
+                (embed.author?.name ?? '').length +
+                (embed.footer?.text ?? '').length;
+
+            for (const field of fields) {
+                expect(field.name.length).toBeGreaterThan(0);
+                expect(field.name.length).toBeLessThanOrEqual(256);
+                expect(field.value.length).toBeGreaterThan(0);
+                expect(field.value.length).toBeLessThanOrEqual(1024);
+                total += field.name.length + field.value.length;
+            }
+        }
+
+        expect(total).toBeLessThanOrEqual(6000);
+        expect(render.limitations.totalLength).toBe(total);
+        expect(render.limitations.truncated).toBe(true);
+        expect(render.limitations.reasons.length).toBeGreaterThan(0);
+        expect(render.limitations.reasons.every(reason => typeof reason === 'string' && reason.length > 0)).toBe(true);
+
+        const limited = embeds[0].fields.find(field => field.name === 'Exibição limitada no Discord');
+        expect(limited).toBeDefined();
+        expect(limited.value).toContain('Alguns recursos desta ficha aparecem completos apenas no site do Kami');
+        expect(limited.value.length).toBeLessThanOrEqual(1024);
+    });
+
+    it('quando o resumo "Mais seções" não cabe no orçamento, registra sections-omitted no bloco limitado', () => {
+        const sections = Array.from({ length: 20 }, (_, index) => ({
+            name: `S${index + 1}`,
+            position: index,
+            type: 0,
+            attributes: [{ name: 'A', value: 'x'.repeat(963), position: 0, type: 0 }]
+        }));
+        const sheet = fakeSheetRow({
+            user: fakeUserRow({ id: 1, email: null, password: null, has_site_account: false }),
+            attributes: { sections }
+        });
+
+        const render = createSheetRender(sheet, 'pt-br');
+        const embeds = render.embeds.map(embed => embed.toJSON());
+        const limited = embeds[0].fields.find(field => field.name === 'Exibição limitada no Discord');
+
+        expect(embeds.length).toBeLessThanOrEqual(10);
+        expect(embeds.some(embed => embed.title === 'Mais seções')).toBe(false);
+        expect(render.limitations.reasons).toContain('14 seção(ões) foram omitidas para caber no Discord.');
+        expect(limited).toBeDefined();
+        expect(limited.value).toContain('14 seção(ões) foram omitidas para caber no Discord.');
+        expect(render.limitations.totalLength).toBeLessThanOrEqual(6000);
+    });
+
+    it('seção/atributo desconhecido ou valor inválido vira limitação sem lançar', () => {
+        const sheet = fakeSheetRow({
+            user: fakeUserRow({ id: 1, email: null, password: null, has_site_account: false }),
+            attributes: {
+                sections: [
+                    {
+                        name: 'Estranha',
+                        position: 0,
+                        type: 99,
+                        attributes: [{ name: 'X', value: 'y', position: 0, type: 42 }]
+                    },
+                    {
+                        name: 'Número',
+                        position: 1,
+                        type: 0,
+                        attributes: [{ name: 'Inválido', value: 'abc', position: 0, type: 1 }]
+                    }
+                ]
+            }
+        });
+
+        const render = createSheetRender(sheet, 'pt-br');
+
+        expect(render.embeds.length).toBeGreaterThan(0);
+        expect(render.limitations.truncated).toBe(true);
+        expect(render.limitations.reasons.some(reason => reason.includes('layout'))).toBe(true);
+        expect(render.limitations.reasons.some(reason => reason.includes('X'))).toBe(true);
+        expect(render.limitations.reasons.some(reason => reason.includes('inválido'))).toBe(true);
+    });
+
+    it('erro interno inesperado do renderer propaga e não vira SheetTooComplexError', () => {
+        const sheet = fakeSheetRow({
+            attributes: {
+                get sections() {
+                    throw new TypeError('boom no renderer');
+                }
+            }
+        });
+
         let error = null;
 
         try {
@@ -1401,16 +1718,9 @@ describe('/sheet_send', () => {
             error = err;
         }
 
-        expect(error).toBeInstanceOf(SheetTooComplexError);
-        expect(error.reason).toBe('fields');
-        expect(error.details).toEqual({ count: 26, limit: 25 });
-
-        const content = buildSheetTooComplexContent(sheet, 'pt-br', error);
-
-        expect(content).toContain('complexa demais');
-        expect(content).toContain('26');
-        expect(content).toContain('25');
-        expect(content).toContain('kamiapp.com.br/1/ficha/Test%20Sheet?id=10');
+        expect(error).toBeInstanceOf(TypeError);
+        expect(error).not.toBeInstanceOf(SheetTooComplexError);
+        expect(error.message).toBe('boom no renderer');
     });
 
     it('addChunkedFields não cria field vazio e numera os blocos', () => {
@@ -1540,5 +1850,98 @@ describe('/sheet_send', () => {
         );
 
         expect(mockRest.post).not.toHaveBeenCalled();
+    });
+
+    it('seção/atributo de tipo desconhecido com sync responde limitado, mantém IRT e loga sheet.render.limited', async () => {
+        const manyAttributes = Array.from({ length: 26 }, (_, index) => ({
+            name: `Atributo ${index}`,
+            value: 'valor',
+            position: index,
+            type: 0
+        }));
+        const sheet = fakeSheetRow({
+            id: 10,
+            user_id: 1,
+            attributes: {
+                sections: [
+                    {
+                        name: 'Estranha',
+                        position: 0,
+                        type: 99,
+                        attributes: [{ name: 'X', value: 'y', position: 0, type: 42 }]
+                    },
+                    {
+                        name: 'Muitos',
+                        position: 1,
+                        type: 0,
+                        attributes: manyAttributes
+                    }
+                ]
+            }
+        });
+        mockDb.sheets.findFirst.mockResolvedValue(sheet);
+        mockDb.sheets.findUnique.mockResolvedValue(sheet);
+        mockDb.irt_sheets.count.mockResolvedValue(0);
+        const info = jest.spyOn(logger, 'info').mockImplementation(() => undefined);
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+        const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+
+        try {
+            const res = await postCommandAndWaitReply(
+                app,
+                buildCommandInteraction({
+                    name: 'sheet_send',
+                    options: [
+                        { name: 'sheet_name', type: 3, value: 'Test Sheet' },
+                        { name: 'options', type: 3, value: 'sync' }
+                    ]
+                })
+            );
+
+            expect(res.status).toBe(200);
+            const publishCall = mockRest.patch.mock.calls.find(
+                ([, options]) => Array.isArray(options?.body?.embeds) && options.body.embeds.length > 0
+            );
+
+            expect(publishCall).toBeDefined();
+            const rawEmbed = publishCall[1].body.embeds[0];
+            const embed = typeof rawEmbed.toJSON === 'function' ? rawEmbed.toJSON() : rawEmbed;
+            const body = publishCall[1].body;
+
+            expect(body.content ?? '').not.toContain('complexa demais');
+            expect(embed).toBeDefined();
+            expect(embed.fields.length).toBeLessThanOrEqual(25);
+            expect(embed.fields.map(field => field.name)).toContain('Exibição limitada no Discord');
+            const limited = embed.fields.find(field => field.name === 'Exibição limitada no Discord');
+            expect(limited.value).toContain(
+                'A seção Estranha usa um layout que o Discord não reproduz; exibindo o conteúdo básico.'
+            );
+            expect(limited.value).toContain('O atributo X não é exibido no Discord.');
+            expect(limited.value).toContain('1 campo(s) foram omitidos para caber no Discord.');
+            expect(mockDb.irt_sheets.create).toHaveBeenCalled();
+            expect(info).toHaveBeenCalledWith(
+                expect.stringContaining('rendered with limitations on Discord'),
+                expect.objectContaining({
+                    event: 'sheet.render.limited',
+                    sheet_id: 10,
+                    sheet_name: 'Test Sheet',
+                    sheet_owner_id: 1,
+                    language: 'pt-br',
+                    reasons: expect.arrayContaining([
+                        'A seção Estranha usa um layout que o Discord não reproduz; exibindo o conteúdo básico.',
+                        'O atributo X não é exibido no Discord.'
+                    ])
+                })
+            );
+            for (const logFn of [info, warn, error]) {
+                expect(logFn.mock.calls.some(([, context]) => context?.event === 'sheet.render.too_complex')).toBe(
+                    false
+                );
+            }
+        } finally {
+            info.mockRestore();
+            warn.mockRestore();
+            error.mockRestore();
+        }
     });
 });

@@ -123,7 +123,7 @@ describe('/sheet_view', () => {
         );
     });
 
-    it('ficha complexa responde com aviso e botão de link', async () => {
+    it('ficha com campos excedentes é exibida com limitações e botão de link', async () => {
         const attributes = Array.from({ length: 26 }, (_, index) => ({
             name: `Atributo ${index}`,
             value: 'valor',
@@ -154,9 +154,10 @@ describe('/sheet_view', () => {
         const body = lastWebhookBody(mockRest);
         const buttons = (body.components ?? []).flatMap(row => row.components ?? []);
 
-        expect(body.content).toContain('complexa demais');
-        expect(body.content).not.toContain('/vincular');
-        expect(body.embeds).toBeUndefined();
+        expect(body.content ?? '').not.toContain('complexa demais');
+        expect(body.embeds?.length).toBeGreaterThan(0);
+        expect(body.embeds[0].fields.length).toBeLessThanOrEqual(25);
+        expect(body.embeds[0].fields.map(field => field.name)).toContain('Exibição limitada no Discord');
         expect(buttons).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({
@@ -166,7 +167,7 @@ describe('/sheet_view', () => {
             ])
         );
 
-        // Branch blocked do onboarding: convite segue por followUp ephemeral.
+        // Ficha limitada também dispara o onboarding por followUp ephemeral.
         await waitForCall(mockRest.post, 1);
 
         const followUp = mockRest.post.mock.calls[mockRest.post.mock.calls.length - 1][1];
@@ -175,7 +176,7 @@ describe('/sheet_view', () => {
         expect(followUp.body.content).toContain('/vincular');
     });
 
-    it('ficha complexa do próprio dono preserva o aviso de ficha própria', async () => {
+    it('ficha limitada do próprio dono preserva o aviso de ficha própria', async () => {
         const attributes = Array.from({ length: 26 }, (_, index) => ({
             name: `Atributo ${index}`,
             value: 'valor',
@@ -206,7 +207,8 @@ describe('/sheet_view', () => {
         const body = lastWebhookBody(mockRest);
 
         expect(body.content).toContain('Esta ficha é sua');
-        expect(body.content).toContain('complexa demais');
+        expect(body.content ?? '').not.toContain('complexa demais');
+        expect(body.embeds?.length).toBeGreaterThan(0);
     });
 
     it('ficha limitada envia onboarding por followUp ephemeral, fora do texto inline', async () => {

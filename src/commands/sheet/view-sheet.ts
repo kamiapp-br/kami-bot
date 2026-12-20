@@ -51,19 +51,46 @@ async function replyWithSheet(
     language: Available_Languages,
     extraContent?: string
 ) {
-    const result = buildEmbeds(sheet, language);
+    let result: ReturnType<typeof buildEmbeds>;
+
+    try {
+        result = buildEmbeds(sheet, language);
+    } catch (err) {
+        logger.error(err, {
+            event: 'sheet.render.error',
+            sheet_id: sheet.id,
+            sheet_name: sheet.sheet_name,
+            sheet_owner_id: sheet.user_id,
+            language
+        });
+        throw err;
+    }
+
     // O link do author só aparece no hover; o botão garante o CTA visível,
     // inclusive na resposta ephemeral.
     const linkRow = buildSheetLinkRow(getSheetSiteUrl(sheet), language);
 
     if (result.kind === 'tooComplex') {
-        logger.warn('Sheet is too complex for Discord.', {
-            event: 'sheet.render.too_complex',
-            sheet_id: sheet.id,
-            reason: result.error.reason,
-            count: result.error.details?.count,
-            limit: result.error.details?.limit
-        });
+        const detail =
+            result.error.details?.count !== undefined && result.error.details?.limit !== undefined
+                ? `, ${result.error.details.count}/${result.error.details.limit}`
+                : '';
+
+        logger.warn(
+            `Sheet "${sheet.sheet_name}" (id ${sheet.id}, owner ${sheet.user_id}) is too complex for Discord (${result.error.reason}${detail}).`,
+            {
+                event: 'sheet.render.too_complex',
+                sheet_id: sheet.id,
+                sheet_name: sheet.sheet_name,
+                sheet_owner_id: sheet.user_id,
+                language,
+                reason: result.error.reason,
+                count: result.error.details?.count,
+                limit: result.error.details?.limit,
+                section: result.error.details?.section,
+                attribute: result.error.details?.attribute
+            }
+        );
 
         const reply = await int.reply({
             content: extraContent ? `${extraContent}\n\n${result.content}` : result.content,
@@ -78,12 +105,19 @@ async function replyWithSheet(
     const limited = result.render.limitations.truncated;
 
     if (limited) {
-        logger.info('Sheet render is limited on Discord.', {
-            event: 'sheet.render.limited',
-            sheet_id: sheet.id,
-            count: result.render.limitations.reasons.length,
-            total_length: result.render.limitations.totalLength
-        });
+        logger.info(
+            `Sheet "${sheet.sheet_name}" (id ${sheet.id}, owner ${sheet.user_id}) rendered with limitations on Discord: ${result.render.limitations.reasons.join('; ')}`,
+            {
+                event: 'sheet.render.limited',
+                sheet_id: sheet.id,
+                sheet_name: sheet.sheet_name,
+                sheet_owner_id: sheet.user_id,
+                language,
+                reasons: result.render.limitations.reasons,
+                count: result.render.limitations.reasons.length,
+                total_length: result.render.limitations.totalLength
+            }
+        );
     }
 
     const reply = await int.reply({

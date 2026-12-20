@@ -28,6 +28,14 @@ export interface LogContext {
     component?: string;
     args?: string;
     sync_failures?: number;
+    reason?: string | null;
+    reasons?: string[];
+    count?: number;
+    limit?: number;
+    section?: string;
+    attribute?: string;
+    total_length?: number;
+    deactivated?: number;
     instance_role?: string;
     failover_target?: string;
     dns_changed?: boolean;

@@ -109,6 +109,8 @@ async function syncSheetById(sheetId: number): Promise<void> {
                     {
                         event: 'sheet.sync',
                         sheet_id: sheetId,
+                        sheet_name: sheet.sheet_name,
+                        sheet_owner_id: sheet.user_id,
                         sync_failures: result.failed
                     }
                 );
