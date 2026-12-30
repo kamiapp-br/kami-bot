@@ -42,7 +42,7 @@ describe('canal sem permissão de envio em comandos', () => {
             options: [{ name: 'dice', type: 3, value: 'invalido' }],
             appPermissions: VIEW_ONLY
         });
-        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+        const info = jest.spyOn(logger, 'info').mockImplementation(() => undefined);
 
         try {
             const res = await postCommandAndWaitReply(app, interaction);
@@ -54,7 +54,7 @@ describe('canal sem permissão de envio em comandos', () => {
             const invalidDice = localization('pt-br', 'roll|invalid-dice');
             expect(lastWebhookBody(rest).content).toBe(`${invalidDice}\n\n${WARNING}`);
 
-            expect(warn).toHaveBeenCalledWith(
+            expect(info).toHaveBeenCalledWith(
                 expect.stringContaining('forcing ephemeral command response'),
                 expect.objectContaining({
                     event: 'discord.command.missing_channel_permission',
@@ -64,7 +64,7 @@ describe('canal sem permissão de envio em comandos', () => {
                 })
             );
         } finally {
-            warn.mockRestore();
+            info.mockRestore();
         }
     });
 

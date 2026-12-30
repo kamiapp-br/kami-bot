@@ -159,7 +159,7 @@ router.post('/interactions', async (req: Request, res: Response) => {
                     int.enableEphemeralFallback(
                         localization(int.language, 'cmd-interaction|missing-send-permission-warning')
                     );
-                    logger.warn('Bot lacks channel permissions; forcing ephemeral command response', {
+                    logger.info('Bot lacks channel permissions; forcing ephemeral command response', {
                         event: 'discord.command.missing_channel_permission',
                         action: int.data.name,
                         channel_id: int.channel_id,
