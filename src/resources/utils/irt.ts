@@ -61,6 +61,13 @@ export function isMissingIrtMessageError(error: unknown): boolean {
     return code === 10003 || code === 10008 || code === 404 || status === 404;
 }
 
+/** Erros de permissão/acesso do bot ao canal ou à mensagem. */
+export function isIrtAccessError(error: unknown): boolean {
+    const code = readErrorCode(error);
+
+    return code === 50001 || code === 50013;
+}
+
 /**
  * Erros permanentes (falta de existência/acesso) que não vão se resolver em
  * uma nova tentativa. 400/50035 ficam de fora: pedido inválido não some ao
@@ -74,6 +81,7 @@ export function isPermanentIrtError(error: unknown): boolean {
         code === 10003 ||
         code === 10008 ||
         code === 50001 ||
+        code === 50013 ||
         code === 403 ||
         code === 404 ||
         status === 403 ||

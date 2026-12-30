@@ -10,6 +10,7 @@ describe('sheet-labels', () => {
 
         it('marca seção especial como somente site', () => {
             expect(formatSectionChoice('Tabela', 5)).toBe('Tabela | Somente site');
+            expect(formatSectionChoice('Macros', 6)).toBe('Macros | Somente site');
         });
 
         it('trunca nome longo mantendo o sufixo e dentro de 100 caracteres', () => {
@@ -33,6 +34,7 @@ describe('sheet-labels', () => {
             expect(formatAttributeChoice('Força', 0)).toBe('Força | Texto');
             expect(formatAttributeChoice('Vida', 5)).toBe('Vida | Status | Somente site');
             expect(formatAttributeChoice('Tabela', 6)).toBe('Tabela | Tabela | Somente site');
+            expect(formatAttributeChoice('Macro', 7)).toBe('Macro | Macro | Somente site');
         });
 
         it('trunca nome longo mantendo tipo e aviso dentro de 100 caracteres', () => {

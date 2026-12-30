@@ -16,7 +16,8 @@ import { createSheetEmbed } from './sheet-send';
 import syncSheet from '../../resources/utils/sync-sheet';
 import migrateLegacySheet from '../../resources/utils/migrate-legacy-sheet';
 import { buildSheetSiteUrl, isSpecialSection, renameLayoutAttribute } from '../../resources/utils/sheet-site';
-import { formatSectionChoice } from '../../resources/utils/sheet-labels';
+import { isSpecialAttribute } from '../../resources/utils/sheet-editability';
+import { formatAttributeChoice, formatSectionChoice } from '../../resources/utils/sheet-labels';
 import { Command_Category } from '../../types/enums';
 
 export default {
@@ -126,6 +127,16 @@ export default {
         if (existingSection && isSpecialSection(existingSection)) {
             return int.reply({
                 content: localization(language, 'sheet|edit-on-site', [
+                    { replace: '$url$', value: buildSheetSiteUrl(sheet) }
+                ])
+            });
+        }
+
+        const existingAttribute = existingSection?.attributes?.find(a => a.name === attribute);
+
+        if (existingAttribute && isSpecialAttribute(existingAttribute)) {
+            return int.reply({
+                content: localization(language, 'sheet|attribute-edit-on-site', [
                     { replace: '$url$', value: buildSheetSiteUrl(sheet) }
                 ])
             });
@@ -325,20 +336,33 @@ export default {
                     if (!section) {
                         return int.autocomplete([]);
                     } else {
-                        let attributes: Set<string> = new Set();
+                        let attributes: Map<string, number> = new Map();
                         let attributesArray: { name: string; value: string }[] = [];
 
                         for (let a of section.attributes) {
-                            attributes.add(a.name);
+                            attributes.set(a.name, Number(a.type));
                         }
 
-                        let search = similaritySearch(int.getArgs().get(focused.name).value, Array.from(attributes));
+                        let search = similaritySearch(
+                            int.getArgs().get(focused.name).value,
+                            Array.from(attributes.keys())
+                        );
 
                         for (let s = 0; s < 6; s++) {
                             if (attributesArray.length <= 6 && search.allMatches[s]) {
+                                const attributeName = search.allMatches[s].value;
+                                const label = formatAttributeChoice(
+                                    attributeName,
+                                    attributes.get(attributeName)!
+                                );
+
+                                if (!label) {
+                                    continue;
+                                }
+
                                 attributesArray.push({
-                                    name: search.allMatches[s].value,
-                                    value: search.allMatches[s].value
+                                    name: label,
+                                    value: attributeName
                                 });
                             }
                         }

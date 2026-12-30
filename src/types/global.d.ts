@@ -133,7 +133,8 @@ declare global {
         HEADER = 2,
         STATUS = 3,
         GALLERY = 4,
-        TABLE = 5
+        TABLE = 5,
+        MACRO = 6
     }
 
     enum Attribute_Type {
@@ -143,7 +144,8 @@ declare global {
         LIST = 3,
         BAR = 4,
         STATUS = 5,
-        TABLE = 6
+        TABLE = 6,
+        MACRO_REF = 7
     }
 
     enum Macro_Type {

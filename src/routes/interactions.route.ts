@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { InteractionResponseType, InteractionType } from 'discord-interactions';
 import { Interaction } from '../resources/utils/interaction-handler';
+import { lacksChannelSendPermission } from '../resources/utils/discord-permissions';
 import commands from '../commands';
 import components from '../components';
 import logger from '../configs/logger';
@@ -154,6 +155,18 @@ router.post('/interactions', async (req: Request, res: Response) => {
                     content: localization(int.language, 'cmd-interaction|owner-only')
                 });
             } else {
+                if (int.inGuild() && int.hasGuildInstall() && lacksChannelSendPermission(int.app_permissions)) {
+                    int.enableEphemeralFallback(
+                        localization(int.language, 'cmd-interaction|missing-send-permission-warning')
+                    );
+                    logger.warn('Bot lacks channel permissions; forcing ephemeral command response', {
+                        event: 'discord.command.missing_channel_permission',
+                        action: int.data.name,
+                        channel_id: int.channel_id,
+                        guild_id: int.guild_id
+                    });
+                }
+
                 if (!command.doNotAcknowledge) {
                     switch (command.category) {
                         case Command_Category.GENERAL:

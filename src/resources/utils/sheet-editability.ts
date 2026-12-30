@@ -3,9 +3,9 @@ import { Attribute_Type, Section_Type } from '../../types/enums';
 /**
  * Motivos de bloqueio de escrita no `/ficha`:
  * - `special-section`: a seção tem semântica própria no site (descrição, cabeçalho,
- *   status, galeria, tabela) e só pode ser editada por lá;
- * - `special-attribute`: o atributo é do tipo status (5) ou tabela (6), que o bot
- *   não sabe montar.
+ *   status, galeria, tabela, macro) e só pode ser editada por lá;
+ * - `special-attribute`: o atributo é do tipo status (5), tabela (6) ou macro (7),
+ *   que o bot não sabe montar.
  */
 export type Sheet_Edit_Block_Reason = 'special-section' | 'special-attribute';
 
@@ -18,7 +18,9 @@ export type Sheet_Edit_Block = {
 export function isSpecialAttribute(attribute: Attribute): boolean {
     const type = Number(attribute.type);
 
-    return type === Attribute_Type.STATUS || type === Attribute_Type.TABLE;
+    return (
+        type === Attribute_Type.STATUS || type === Attribute_Type.TABLE || type === Attribute_Type.MACRO_REF
+    );
 }
 
 /**

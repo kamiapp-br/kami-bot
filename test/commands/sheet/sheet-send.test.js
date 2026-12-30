@@ -1,4 +1,5 @@
 const { InteractionResponseType } = require('discord-interactions');
+const { PermissionFlagsBits } = require('discord-api-types/v10');
 
 // Mocks em test/mocks/{rest,database}.ts.
 jest.mock('../../../src/configs/rest', () => require('../../mocks/rest'));
@@ -48,6 +49,10 @@ const sectionedAttributes = {
         }
     ]
 };
+
+const missingAccessContent =
+    'A ficha foi enviada, mas o Kami não tem permissão para acessar este canal. ' +
+    'A sincronização não foi ativada. Dê ao Kami permissão para ver o canal e enviar mensagens e tente novamente.';
 
 beforeAll(async () => {
     await waitAppReady();
@@ -287,20 +292,21 @@ describe('/sheet_send', () => {
         expect(followUp.content).toContain('sincronização');
     });
 
-    it('mantém o vínculo quando o botão de desativar falha', async () => {
+    it('mantém o vínculo e não avisa perda de acesso quando o botão de desativar falha por outro erro', async () => {
         const sheet = fakeSheetRow({ id: 10, user_id: 1, attributes: sectionedAttributes });
         mockDb.sheets.findFirst.mockResolvedValue(sheet);
         mockDb.sheets.findUnique.mockResolvedValue(sheet);
         mockDb.irt_sheets.count.mockResolvedValue(0);
 
-        // O PATCH do botão (canal) falha; o publish (webhook) continua ok.
-        mockRest.patch.mockImplementation(async (url, options) => {
+        // O PATCH do botão (canal) falha por erro genérico; o publish (webhook) continua ok.
+        mockRest.patch.mockImplementation(async url => {
             if (String(url).includes('/channels/')) {
                 throw new Error('discord fora');
             }
 
             return { id: '999999999999999999' };
         });
+        const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
 
         await postCommandAndWaitReply(
             app,
@@ -313,8 +319,129 @@ describe('/sheet_send', () => {
             })
         );
 
-        // A sincronização continua valendo mesmo sem o botão.
+        await waitForCall(mockRest.patch, 2);
+
+        // A sincronização continua valendo mesmo sem o botão e sem aviso de permissão.
         expect(mockDb.irt_sheets.create).toHaveBeenCalled();
+        expect(mockDb.irt_sheets.deleteMany).not.toHaveBeenCalled();
+        expect(mockRest.post).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledWith(
+            expect.any(Error),
+            expect.objectContaining({
+                event: 'sheet.send.irt_button_failed',
+                sheet_id: 10,
+                msg_id: '999999999999999999'
+            })
+        );
+
+        error.mockRestore();
+    });
+
+    it.each([
+        ['50001 Missing Access', 50001, 'Missing Access'],
+        ['50013 Missing Permissions', 50013, 'Missing Permissions']
+    ])(
+        'desfaz o vínculo e avisa em privado quando o botão de desativar falha por falta de acesso (%s)',
+        async (_label, code, message) => {
+            const sheet = fakeSheetRow({ id: 10, user_id: 1, attributes: sectionedAttributes });
+            mockDb.sheets.findFirst.mockResolvedValue(sheet);
+            mockDb.sheets.findUnique.mockResolvedValue(sheet);
+            mockDb.irt_sheets.count.mockResolvedValue(0);
+
+            // O PATCH do botão (canal) falha com Missing Access/Missing Permissions.
+            mockRest.patch.mockImplementation(async url => {
+                if (String(url).includes('/channels/')) {
+                    throw Object.assign(new Error(message), { code, status: 403 });
+                }
+
+                return { id: '999999999999999999' };
+            });
+            const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+            const res = await postCommandAndWaitReply(
+                app,
+                buildCommandInteraction({
+                    name: 'sheet_send',
+                    options: [
+                        { name: 'sheet_name', type: 3, value: 'Test Sheet' },
+                        { name: 'options', type: 3, value: 'sync' }
+                    ]
+                })
+            );
+
+            await waitForCall(mockRest.post, 1);
+
+            expect(res.status).toBe(200);
+            expect(mockDb.irt_sheets.create).toHaveBeenCalled();
+            expect(mockDb.irt_sheets.deleteMany).toHaveBeenCalledWith({
+                where: { msg_id: '999999999999999999' }
+            });
+            expect(warn).toHaveBeenCalledWith(
+                expect.any(Error),
+                expect.objectContaining({
+                    event: 'sheet.send.irt_access_denied',
+                    sheet_id: 10,
+                    msg_id: '999999999999999999'
+                })
+            );
+
+            const followUp = lastFollowUpBody(mockRest);
+
+            expect(followUp.flags).toBe(64);
+            expect(followUp.content).toBe(missingAccessContent);
+
+            warn.mockRestore();
+        }
+    );
+
+    it('avisa em privado mesmo quando o rollback do vínculo falha', async () => {
+        const sheet = fakeSheetRow({ id: 10, user_id: 1, attributes: sectionedAttributes });
+        mockDb.sheets.findFirst.mockResolvedValue(sheet);
+        mockDb.sheets.findUnique.mockResolvedValue(sheet);
+        mockDb.irt_sheets.count.mockResolvedValue(0);
+        mockDb.irt_sheets.deleteMany.mockRejectedValueOnce(new Error('banco indisponível'));
+
+        mockRest.patch.mockImplementation(async url => {
+            if (String(url).includes('/channels/')) {
+                throw Object.assign(new Error('Missing Access'), { code: 50001, status: 403 });
+            }
+
+            return { id: '999999999999999999' };
+        });
+        const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+
+        const res = await postCommandAndWaitReply(
+            app,
+            buildCommandInteraction({
+                name: 'sheet_send',
+                options: [
+                    { name: 'sheet_name', type: 3, value: 'Test Sheet' },
+                    { name: 'options', type: 3, value: 'sync' }
+                ]
+            })
+        );
+
+        await waitForCall(mockRest.post, 1);
+
+        expect(res.status).toBe(200);
+        expect(mockDb.irt_sheets.deleteMany).toHaveBeenCalledWith({
+            where: { msg_id: '999999999999999999' }
+        });
+        expect(error).toHaveBeenCalledWith(
+            expect.any(Error),
+            expect.objectContaining({
+                event: 'sheet.send.irt_access_rollback_failed',
+                sheet_id: 10,
+                msg_id: '999999999999999999'
+            })
+        );
+        const followUp = lastFollowUpBody(mockRest);
+
+        expect(followUp.flags).toBe(64);
+        expect(followUp.content).toBe(missingAccessContent);
+        expect(error.mock.calls.some(([, context]) => context?.event === 'sheet.send.irt_button_failed')).toBe(false);
+
+        error.mockRestore();
     });
 
     it('bloqueia sync em DM e envia a ficha sem sincronização', async () => {
@@ -364,6 +491,109 @@ describe('/sheet_send', () => {
         expect(mockDb.irt_sheets.create).not.toHaveBeenCalled();
         expect(body.content).toContain('só pode ser usada em servidores');
         expect(body.embeds?.length).toBeGreaterThan(0);
+    });
+
+    it('não ativa o IRT e avisa em privado quando o bot não pode enviar mensagens normais no canal', async () => {
+        const sheet = fakeSheetRow({ id: 10, user_id: 1, attributes: sectionedAttributes });
+        mockDb.sheets.findFirst.mockResolvedValue(sheet);
+        mockDb.sheets.findUnique.mockResolvedValue(sheet);
+        mockDb.irt_sheets.count.mockResolvedValue(0);
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+        try {
+            const res = await postCommandAndWaitReply(
+                app,
+                buildCommandInteraction({
+                    name: 'sheet_send',
+                    appPermissions: PermissionFlagsBits.ViewChannel.toString(),
+                    options: [
+                        { name: 'sheet_name', type: 3, value: 'Test Sheet' },
+                        { name: 'options', type: 3, value: 'sync' }
+                    ]
+                })
+            );
+
+            await waitForCall(mockRest.post, 1);
+
+            expect(res.status).toBe(200);
+            expect(res.body.type).toBe(InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE);
+            expect(res.body.data.flags).toBe(64);
+            expect(mockDb.irt_sheets.create).not.toHaveBeenCalled();
+            expect(mockRest.patch.mock.calls.some(([url]) => String(url).includes('/channels/'))).toBe(false);
+
+            const reply = lastWebhookBody(mockRest);
+            expect(reply.embeds?.length).toBeGreaterThan(0);
+            expect(reply.content).toContain('não tem permissão para enviar mensagens normais neste canal');
+
+            const followUp = lastFollowUpBody(mockRest);
+            expect(followUp.flags).toBe(64);
+            expect(followUp.content).toBe(missingAccessContent);
+
+            expect(warn).toHaveBeenCalledWith(
+                expect.stringContaining('Skipped IRT sync'),
+                expect.objectContaining({
+                    event: 'sheet.send.irt_skipped_missing_permission',
+                    sheet_id: 10,
+                    sheet_name: 'Test Sheet',
+                    sheet_owner_id: 1,
+                    language: 'pt-br'
+                })
+            );
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it('falha no follow-up do aviso de permissão ainda mantém a sincronização desativada sem lançar', async () => {
+        const sheet = fakeSheetRow({ id: 10, user_id: 1, attributes: sectionedAttributes });
+        mockDb.sheets.findFirst.mockResolvedValue(sheet);
+        mockDb.sheets.findUnique.mockResolvedValue(sheet);
+        mockDb.irt_sheets.count.mockResolvedValue(0);
+        mockRest.post.mockRejectedValueOnce(new Error('webhook fora'));
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+        const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+
+        try {
+            const res = await postCommandAndWaitReply(
+                app,
+                buildCommandInteraction({
+                    name: 'sheet_send',
+                    appPermissions: PermissionFlagsBits.ViewChannel.toString(),
+                    options: [
+                        { name: 'sheet_name', type: 3, value: 'Test Sheet' },
+                        { name: 'options', type: 3, value: 'sync' }
+                    ]
+                })
+            );
+
+            await waitForCall(mockRest.post, 1);
+
+            expect(res.status).toBe(200);
+            expect(mockDb.irt_sheets.create).not.toHaveBeenCalled();
+            expect(mockRest.patch.mock.calls.some(([url]) => String(url).includes('/channels/'))).toBe(false);
+
+            const reply = lastWebhookBody(mockRest);
+            expect(reply.embeds?.length).toBeGreaterThan(0);
+            expect(reply.content).toContain('não tem permissão para enviar mensagens normais neste canal');
+            expect(warn).toHaveBeenCalledWith(
+                expect.stringContaining('Skipped IRT sync'),
+                expect.objectContaining({
+                    event: 'sheet.send.irt_skipped_missing_permission',
+                    sheet_id: 10
+                })
+            );
+            expect(error).toHaveBeenCalledWith(
+                expect.any(Error),
+                expect.objectContaining({
+                    event: 'sheet.send.irt_access_notice_failed',
+                    sheet_id: 10,
+                    msg_id: '999999999999999999'
+                })
+            );
+        } finally {
+            warn.mockRestore();
+            error.mockRestore();
+        }
     });
 
     it('limite de 3 sincronizadas para nao-premium', async () => {
@@ -1943,5 +2173,177 @@ describe('/sheet_send', () => {
             warn.mockRestore();
             error.mockRestore();
         }
+    });
+
+    describe('seção Macro (type 6)', () => {
+        const macroSheetSections = [
+            {
+                name: 'Atributos',
+                position: 0,
+                type: 0,
+                attributes: [{ name: 'Força', value: '10', position: 0, type: 0 }]
+            },
+            {
+                name: 'Macros',
+                position: 1,
+                type: 6,
+                attributes: [
+                    { name: 'Macro', type: 7, value: { macroId: 987654 }, position: 0 }
+                ]
+            }
+        ];
+        const macroSiteUrl = 'https://kamiapp.com.br/1/ficha/Test%20Sheet?id=10';
+
+        const macroSheet = (sections = macroSheetSections) =>
+            fakeSheetRow({
+                id: 10,
+                user_id: 1,
+                sheet_name: 'Test Sheet',
+                attributes: { sections },
+                user: fakeUserRow({ id: 1, email: null, password: null, has_site_account: false })
+            });
+
+        it('renderiza aviso com link sem expor macro nem registrar limitação', () => {
+            const sheet = macroSheet();
+
+            const render = createSheetRender(sheet, 'pt-br');
+            const embeds = render.embeds.map(embed => embed.toJSON());
+            const [standard, macro] = embeds;
+
+            expect(embeds).toHaveLength(2);
+            expect(macro.title).toBe('Macros');
+            expect(macro.description).toBe(
+                `Os macros desta seção só podem ser vistos e editados no site do Kami. Acesse: ${macroSiteUrl}`
+            );
+            expect(macro.fields ?? []).toEqual([]);
+            expect(render.limitations.truncated).toBe(false);
+            expect(render.limitations.reasons).toEqual([]);
+
+            const raw = JSON.stringify(embeds);
+            expect(raw).not.toContain('987654');
+            expect(raw).not.toContain('macroId');
+            expect(raw).not.toContain('layout que o Discord não reproduz');
+            expect(raw).not.toContain('não é exibido no Discord');
+            expect(raw).not.toContain('Exibição limitada no Discord');
+
+            // A seção padrão continua sendo renderizada normalmente.
+            expect(standard.fields.map(field => field.name)).toContain('Força');
+            expect(standard.fields.find(field => field.name === 'Força').value).toBe('10');
+        });
+
+        it('ignora atributo MACRO_REF em seção padrão sem avisar missing-attribute', () => {
+            const sheet = macroSheet([
+                {
+                    name: 'Atributos',
+                    position: 0,
+                    type: 0,
+                    attributes: [
+                        { name: 'Meu Macro', type: 7, value: { macroId: 424242 }, position: 0 },
+                        { name: 'Força', value: '10', position: 1, type: 0 }
+                    ]
+                }
+            ]);
+
+            const render = createSheetRender(sheet, 'pt-br');
+            const embeds = render.embeds.map(embed => embed.toJSON());
+            const [embed] = embeds;
+            const raw = JSON.stringify(embeds);
+
+            expect(render.limitations.truncated).toBe(false);
+            expect(render.limitations.reasons).toEqual([]);
+            expect(raw).not.toContain('Meu Macro');
+            expect(raw).not.toContain('424242');
+            expect(raw).not.toContain('macroId');
+            expect(raw).not.toContain('não é exibido no Discord');
+            expect(raw).not.toContain('Exibição limitada no Discord');
+
+            expect(embed.fields.map(field => field.name)).toEqual(['Força']);
+            expect(embed.fields[0].value).toBe('10');
+            expect(embed.fields.some(field => field.name === 'Meu Macro')).toBe(false);
+        });
+
+        it('ficha só com seção Macro não cai em empty-sheet', () => {
+            const sheet = macroSheet([macroSheetSections[1]]);
+
+            const render = createSheetRender(sheet, 'pt-br');
+            const [embed] = render.embeds.map(item => item.toJSON());
+
+            expect(render.embeds).toHaveLength(1);
+            expect(embed.description).toContain('Os macros desta seção só podem ser vistos e editados no site do Kami.');
+            expect(embed.description).toContain(macroSiteUrl);
+            expect(embed.description).not.toContain('ainda não tem seções');
+            expect(embed.title).toContain('Macros | Ficha: Test Sheet');
+            expect(render.limitations.truncated).toBe(false);
+            expect(render.limitations.reasons).toEqual([]);
+        });
+
+        it('usa o texto em inglês no idioma en-us', () => {
+            const sheet = macroSheet([macroSheetSections[1]]);
+
+            const render = createSheetRender(sheet, 'en-us');
+            const [embed] = render.embeds.map(item => item.toJSON());
+
+            expect(embed.description).toBe(
+                `The macros in this section can only be viewed and edited on the Kami website. Visit: ${macroSiteUrl}`
+            );
+            expect(render.limitations.truncated).toBe(false);
+            expect(render.limitations.reasons).toEqual([]);
+        });
+
+        it('seção de tipo desconhecido continua avisando unknown-section e exibindo o conteúdo básico', () => {
+            const sheet = macroSheet([
+                {
+                    name: 'Estranha',
+                    position: 0,
+                    type: 99,
+                    attributes: [{ name: 'X', value: 'y', position: 0, type: 0 }]
+                },
+                macroSheetSections[0]
+            ]);
+
+            const render = createSheetRender(sheet, 'pt-br');
+            const [strange, standard] = render.embeds.map(item => item.toJSON());
+
+            expect(render.limitations.truncated).toBe(true);
+            expect(render.limitations.reasons).toContain(
+                'A seção Estranha usa um layout que o Discord não reproduz; exibindo o conteúdo básico.'
+            );
+            expect(strange.fields).toEqual(
+                expect.arrayContaining([expect.objectContaining({ name: 'X', value: 'y' })])
+            );
+            expect(standard.fields.map(field => field.name)).toContain('Força');
+        });
+
+        it('/sheet_send responde com embed da seção Macro e botão de link sem erro', async () => {
+            mockDb.sheets.findFirst.mockResolvedValue(macroSheet());
+
+            const res = await postCommandAndWaitReply(
+                app,
+                buildCommandInteraction({
+                    name: 'sheet_send',
+                    options: [{ name: 'sheet_name', type: 3, value: 'Test Sheet' }]
+                })
+            );
+
+            expect(res.status).toBe(200);
+            const body = lastWebhookBody(mockRest);
+            const buttons = (body.components ?? []).flatMap(row => row.components ?? []);
+            const embedsJson = JSON.stringify(body.embeds ?? []);
+
+            expect(body.embeds).toHaveLength(2);
+            expect(embedsJson).toContain('Os macros desta seção só podem ser vistos e editados no site do Kami.');
+            expect(embedsJson).not.toContain('987654');
+            expect(body.content ?? '').not.toContain('complexa demais');
+            expect(body.content ?? '').not.toContain('erro');
+            expect(buttons).toEqual(
+                expect.arrayContaining([
+                    expect.objectContaining({
+                        type: 2,
+                        style: 5,
+                        url: macroSiteUrl
+                    })
+                ])
+            );
+        });
     });
 });

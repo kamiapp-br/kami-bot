@@ -12,7 +12,7 @@ import rest from '../../configs/rest';
 import logger from '../../configs/logger';
 import { buildSheetSiteUrl } from '../../resources/utils/sheet-site';
 import { sendSiteAccountOnboarding } from '../../resources/utils/sheet-onboarding';
-import { deactivateIrtSheets, pruneDeadIrtSheets } from '../../resources/utils/irt';
+import { deactivateIrtSheets, isIrtAccessError, pruneDeadIrtSheets } from '../../resources/utils/irt';
 
 export type SheetTooComplexReason =
     | 'embeds'
@@ -1048,6 +1048,36 @@ export default {
                 limited: render.limitations.truncated
             });
 
+            if (int.isEphemeralFallbackEnabled()) {
+                logger.warn(
+                    `Skipped IRT sync for sheet "${sheet.sheet_name}" (id ${sheet.id}) because the bot lacks channel send permission; response was ephemeral.`,
+                    {
+                        event: 'sheet.send.irt_skipped_missing_permission',
+                        sheet_id: sheet.id,
+                        sheet_name: sheet.sheet_name,
+                        sheet_owner_id: sheet.user_id,
+                        language,
+                        channel_id: channelId,
+                        msg_id: msg.id
+                    }
+                );
+
+                await int
+                    .followUp({
+                        content: localization(language, 'sheet-send|irt-missing-access'),
+                        flags: InteractionResponseFlags.EPHEMERAL
+                    })
+                    .catch(noticeError => {
+                        logger.error(noticeError, {
+                            event: 'sheet.send.irt_access_notice_failed',
+                            sheet_id: sheet.id,
+                            msg_id: msg.id
+                        });
+                    });
+
+                return;
+            }
+
             let createResult: 'created' | 'limit';
 
             try {
@@ -1127,7 +1157,41 @@ export default {
                         'Content-Type': 'application/json'
                     }
                 })
-                .catch(err => {
+                .catch(async err => {
+                    if (isIrtAccessError(err)) {
+                        logger.warn(err, {
+                            event: 'sheet.send.irt_access_denied',
+                            sheet_id: sheet.id,
+                            channel_id: channelId,
+                            msg_id: msg.id
+                        });
+
+                        try {
+                            await SheetController.deleteIrtSheetByMsgId(msg.id);
+                        } catch (rollbackError) {
+                            logger.error(rollbackError, {
+                                event: 'sheet.send.irt_access_rollback_failed',
+                                sheet_id: sheet.id,
+                                msg_id: msg.id
+                            });
+                        }
+
+                        await int
+                            .followUp({
+                                content: localization(language, 'sheet-send|irt-missing-access'),
+                                flags: InteractionResponseFlags.EPHEMERAL
+                            })
+                            .catch(noticeError => {
+                                logger.error(noticeError, {
+                                    event: 'sheet.send.irt_access_notice_failed',
+                                    sheet_id: sheet.id,
+                                    msg_id: msg.id
+                                });
+                            });
+
+                        return;
+                    }
+
                     // O vínculo continua válido: a mensagem segue sincronizando
                     // e o usuário pode desativar a sincronização pelo comando.
                     logger.error(err, {
@@ -1402,6 +1466,10 @@ function createSheetEmbedInternal(sheet: Sheet, language: Available_Languages) {
                 // @ts-ignore
                 processedAttribute = toBarAttribute(attribute);
                 break;
+            case Attribute_Type.MACRO_REF:
+                // Referência de macro é exclusiva do site: nunca é exibida nem
+                // vira aviso de atributo ausente (a seção Macro já tem o próprio).
+                return;
             default:
                 limitedFeatures.push(
                     localization(language, 'sheet-send|missing-attribute', [
@@ -1543,6 +1611,11 @@ function createSheetEmbedInternal(sheet: Sheet, language: Available_Languages) {
                 tableAttribute = undefined;
                 description = localization(language, 'sheet-send|empty-section');
             }
+        } else if (sectionType === Section_Type.MACRO) {
+            // Recurso exclusivo do site: o bot só mostra o aviso com o link da ficha.
+            description = clipDescription(
+                localization(language, 'sheet-send|macro-section', [{ replace: '$url$', value: siteUrl }])
+            );
         } else if (sectionType !== Section_Type.STANDARD) {
             limitedFeatures.push(
                 localization(language, 'sheet-send|unknown-section', [
@@ -1616,6 +1689,8 @@ function createSheetEmbedInternal(sheet: Sheet, language: Available_Languages) {
                     limitedFeatures.push(localization(language, 'sheet-send|table-split'));
                 }
             }
+        } else if (sectionType === Section_Type.MACRO) {
+            // A seção Macro não renderiza atributos: o conteúdo é exclusivo do site.
         } else if (sectionType === Section_Type.STANDARD) {
             for (const attribute of section.attributes) {
                 if (state.exhausted) {

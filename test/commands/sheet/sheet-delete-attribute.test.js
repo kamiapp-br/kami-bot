@@ -93,6 +93,44 @@ describe('/sheet_delete_attribute', () => {
         expect(lastWebhookBody(mockRest).content).toContain('só pode ser editada no site');
     });
 
+    it('bloqueia apagar atributo macro em seção padrão e encaminha para o site', async () => {
+        mockDb.sheets.findFirst.mockResolvedValue(
+            sheetWithSection({
+                attributes: {
+                    sections: [
+                        {
+                            name: 'Atributos',
+                            position: 0,
+                            type: 0,
+                            attributes: [
+                                { name: 'Macro', type: 7, value: { macroId: 987654 }, position: 0 }
+                            ]
+                        }
+                    ]
+                }
+            })
+        );
+
+        await postCommandAndWaitReply(
+            app,
+            buildCommandInteraction({
+                name: 'sheet_delete_attribute',
+                options: [
+                    { name: 'sheet_name', type: 3, value: 'Test Sheet' },
+                    { name: 'section', type: 3, value: 'Atributos' },
+                    { name: 'attribute', type: 3, value: 'Macro' }
+                ]
+            })
+        );
+
+        expect(mockDb.sheets.update).not.toHaveBeenCalled();
+        const body = lastWebhookBody(mockRest);
+        expect(body.content).toBe(
+            'Este atributo só pode ser editado no site do Kami. Acesse: https://kamiapp.com.br/1/ficha/Test%20Sheet?id=10'
+        );
+        expect(body.components ?? []).toEqual([]);
+    });
+
     it('caso valido pede confirmacao', async () => {
         mockDb.sheets.findFirst.mockResolvedValue(sheetWithSection());
 
@@ -557,5 +595,58 @@ describe('/sheet_delete_attribute autocomplete pt-br e vazio', () => {
         } finally {
             errorSpy.mockRestore();
         }
+    });
+
+    it('autocomplete de attribute mostra tipo e Somente site e omite nome acima de 100 caracteres', async () => {
+        mockDb.sheets.findFirst.mockResolvedValue(
+            sheetWithSection({
+                attributes: {
+                    sections: [
+                        {
+                            name: 'Atributos',
+                            position: 0,
+                            type: 0,
+                            attributes: [
+                                { name: 'Meu Macro', type: 7, value: { macroId: 42 }, position: 0 },
+                                { name: 'Hp', value: '10', position: 1, type: 0 },
+                                { name: 'x'.repeat(101), value: 'y', position: 2, type: 0 },
+                                { name: 'y'.repeat(100), value: 'z', position: 3, type: 0 }
+                            ]
+                        }
+                    ]
+                }
+            })
+        );
+
+        const res = await postSignedInteraction(
+            app,
+            buildAutocompleteInteraction({
+                name: 'sheet_delete_attribute',
+                focusedOption: { name: 'attribute', type: 3, value: '' },
+                options: [
+                    { name: 'sheet_name', type: 3, value: 'Test Sheet' },
+                    { name: 'section', type: 3, value: 'Atributos' }
+                ]
+            })
+        );
+
+        expect(res.status).toBe(200);
+        expect(res.body.type).toBe(8);
+        const choices = res.body.data.choices;
+
+        expect(choices).toHaveLength(3);
+        expect(choices).toEqual(
+            expect.arrayContaining([
+                { name: 'Meu Macro | Macro | Somente site', value: 'Meu Macro' },
+                { name: 'Hp | Texto', value: 'Hp' }
+            ])
+        );
+        expect(choices.some(choice => choice.value === 'x'.repeat(101))).toBe(false);
+
+        // O limite de 100 caracteres do Discord é inclusivo no value cru.
+        const boundary = choices.find(choice => choice.value === 'y'.repeat(100));
+        expect(boundary).toBeDefined();
+        expect(boundary.name.length).toBeLessThanOrEqual(100);
+        expect(boundary.name.endsWith('… | Texto')).toBe(true);
     });
 });

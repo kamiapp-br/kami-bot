@@ -1,7 +1,16 @@
 const nacl = require('tweetnacl');
 const request = require('supertest');
 const { InteractionType } = require('discord-interactions');
+const { PermissionFlagsBits } = require('discord-api-types/v10');
 const { waitForCall } = require('./mock-factories');
+
+const DEFAULT_APP_PERMISSIONS = (
+    PermissionFlagsBits.ViewChannel |
+    PermissionFlagsBits.SendMessages |
+    PermissionFlagsBits.EmbedLinks |
+    PermissionFlagsBits.AttachFiles |
+    PermissionFlagsBits.ReadMessageHistory
+).toString();
 
 // =============================================================================
 // Factory de payloads de interação do Discord para testes.
@@ -70,7 +79,7 @@ function withGuild(opts, payload) {
         features: []
     };
     payload.channel = { id: opts.channelId ?? defaults.channelId, type: 0 };
-    payload.app_permissions = '0';
+    payload.app_permissions = opts.appPermissions ?? DEFAULT_APP_PERMISSIONS;
     payload.authorizing_integration_owners = { 0: guildId };
     payload.member = { roles: [], user: discordUser(opts) };
     return payload;

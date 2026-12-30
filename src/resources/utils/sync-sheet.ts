@@ -6,7 +6,15 @@ import UserController from '../../controllers/user.controller';
 import db from '../../configs/database';
 import logger from '../../configs/logger';
 import { Available_Languages } from '../../types/enums';
-import { deactivateIrtSheets, isDiscordPayloadLimitError, isPermanentIrtError, readDiscordPayloadLimit } from './irt';
+import { localization } from '../localization';
+import {
+    deactivateIrtSheets,
+    isDiscordPayloadLimitError,
+    isIrtAccessError,
+    isPermanentIrtError,
+    readDiscordPayloadLimit
+} from './irt';
+import { sendDirectMessage } from './discord-dm';
 
 export interface SyncSheetResult {
     updated: number;
@@ -47,7 +55,7 @@ async function registerPermanentFailure(
     irtSheet: Irt_Sheet,
     sheetId: number,
     context: { sheetName?: string; sheetOwnerId?: number } = {}
-): Promise<void> {
+): Promise<boolean> {
     const logContext = {
         sheet_id: sheetId,
         sheet_name: context.sheetName,
@@ -66,7 +74,7 @@ async function registerPermanentFailure(
             `IRT message ${irtSheet.msg_id} (sheet ${sheetId}) failed permanently and the link no longer exists.`,
             { event: 'sheet.sync.link_missing', ...logContext }
         );
-        return;
+        return false;
     }
 
     const failures = Number(row.sync_failures);
@@ -76,7 +84,7 @@ async function registerPermanentFailure(
             `IRT message ${irtSheet.msg_id} (sheet ${sheetId}) failed permanently; failure ${failures}/${MAX_IRT_SYNC_FAILURES}.`,
             { event: 'sheet.sync.message_missing', ...logContext, sync_failures: failures }
         );
-        return;
+        return false;
     }
 
     // O DELETE é condicionado ao contador: se outra instância sincronizou a
@@ -98,6 +106,8 @@ async function registerPermanentFailure(
             sync_failures: failures
         }
     );
+
+    return removed > 0;
 }
 
 function describeSheet(sheet: Sheet): string {
@@ -323,6 +333,7 @@ async function syncSheetNow(data: {
 
         let updated = 0;
         let failed = 0;
+        let accessLost = false;
 
         for (let index = 0; index < pending.length; index += 1) {
             const irtSheet = pending[index];
@@ -405,10 +416,14 @@ async function syncSheetNow(data: {
 
                 if (isPermanentIrtError(err)) {
                     try {
-                        await registerPermanentFailure(irtSheet, data.sheet.id, {
+                        const removed = await registerPermanentFailure(irtSheet, data.sheet.id, {
                             sheetName: data.sheet.sheet_name,
                             sheetOwnerId: data.sheet.user_id
                         });
+
+                        if (removed && isIrtAccessError(err)) {
+                            accessLost = true;
+                        }
                     } catch (failureError) {
                         logger.error(failureError, {
                             event: 'sheet.sync.failure_record_failed',
@@ -423,6 +438,14 @@ async function syncSheetNow(data: {
             if (index < pending.length - 1) {
                 await new Promise(resolve => setTimeout(resolve, 3000));
             }
+        }
+
+        if (accessLost) {
+            await sendDirectMessage(user.discord_id as unknown as string | undefined, {
+                content: localization(language, 'sheet-sync|irt-access-lost', [
+                    { replace: '$sheet$', value: data.sheet.sheet_name }
+                ])
+            });
         }
 
         return { updated, failed, skipped: false };

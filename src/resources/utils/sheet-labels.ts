@@ -7,7 +7,8 @@ const ATTRIBUTE_TYPE_LABELS: Record<number, string> = {
     [Attribute_Type.LIST]: 'Lista',
     [Attribute_Type.BAR]: 'Barra de progresso',
     [Attribute_Type.STATUS]: 'Status',
-    [Attribute_Type.TABLE]: 'Tabela'
+    [Attribute_Type.TABLE]: 'Tabela',
+    [Attribute_Type.MACRO_REF]: 'Macro'
 };
 
 // O Discord recusa choice com `name` ou `value` acima de 100 caracteres.
@@ -51,7 +52,7 @@ export function formatSectionChoice(name: string, sectionType: number): string |
 }
 
 /**
- * Rótulo de autocomplete de atributo: sempre mostra o tipo e marca status/tabela
+ * Rótulo de autocomplete de atributo: sempre mostra o tipo e marca status/tabela/macro
  * como somente site, que é o mesmo critério de bloqueio do submit. Retorna
  * `null` quando o nome cru não cabe no `value` do Discord (>100).
  */
@@ -62,7 +63,8 @@ export function formatAttributeChoice(name: string, attrType: number): string | 
 
     const type = Number(attrType);
     const label = ATTRIBUTE_TYPE_LABELS[type] ?? ATTRIBUTE_TYPE_LABELS[Attribute_Type.TEXT];
-    const special = type === Attribute_Type.STATUS || type === Attribute_Type.TABLE;
+    const special =
+        type === Attribute_Type.STATUS || type === Attribute_Type.TABLE || type === Attribute_Type.MACRO_REF;
 
     return fitChoiceName(name, ` | ${label}${special ? ' | Somente site' : ''}`);
 }

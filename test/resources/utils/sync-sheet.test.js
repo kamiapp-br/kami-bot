@@ -208,7 +208,7 @@ describe('syncSheet', () => {
         warn.mockRestore();
     });
 
-    it('mantém o vínculo quando o contador foi zerado por outra sincronização', async () => {
+    it('remove o vínculo e envia DM ao dono quando perde o acesso na 5ª falha', async () => {
         db.irt_sheets.findMany.mockResolvedValue([
             {
                 id: 7,
@@ -221,30 +221,242 @@ describe('syncSheet', () => {
         db.$queryRaw
             .mockResolvedValueOnce([{ id: 7, last_synced_at: null }])
             .mockResolvedValueOnce([{ sync_failures: MAX_IRT_SYNC_FAILURES }]);
-
-        // O banco só remove o vínculo se o contador ainda estiver no limite.
-        // O mock reproduz essa regra: sem a condição, a linha seria apagada.
-        db.$executeRaw.mockImplementation(async strings => {
-            const sql = Array.isArray(strings) ? strings.join('') : String(strings);
-
-            return sql.includes('sync_failures >=') ? 0 : 1;
-        });
-
-        rest.patch.mockRejectedValueOnce({ code: 10008, message: 'Unknown Message' });
-
+        rest.patch.mockRejectedValueOnce(Object.assign(new Error('Missing Access'), { code: 50001, status: 403 }));
         const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
 
         const result = await syncSheet({ sheet, user, language: 'pt-br' });
 
         expect(result).toEqual({ updated: 0, failed: 1, skipped: false });
         expect(db.$executeRaw).toHaveBeenCalledTimes(1);
-        expect(warn).toHaveBeenCalledWith(
-            expect.any(String),
-            expect.objectContaining({ event: 'sheet.sync.link_kept' })
+        const deleteSql = db.$executeRaw.mock.calls[0][0].join('?');
+
+        expect(deleteSql).toContain('DELETE FROM irt_sheets');
+        expect(deleteSql).toContain('WHERE id = ?');
+        expect(deleteSql).toContain('sync_failures >= ?');
+        expect(db.$executeRaw.mock.calls[0].slice(1)).toEqual([7, MAX_IRT_SYNC_FAILURES]);
+        expect(rest.post).toHaveBeenCalledTimes(2);
+        expect(rest.post).toHaveBeenCalledWith(
+            '/users/@me/channels',
+            expect.objectContaining({ body: { recipient_id: user.discord_id } })
         );
+        const messageCall = rest.post.mock.calls.find(([url]) => String(url).endsWith('/messages'));
+
+        expect(messageCall).toBeDefined();
+        expect(messageCall[0]).toBe('/channels/999999999999999999/messages');
+        expect(messageCall[1].body).toEqual({
+            content:
+                'O Kami perdeu o acesso ao canal onde a ficha "Test Sheet" estava sincronizada, então a sincronização foi desativada. ' +
+                'Dê ao Kami permissão para ver o canal e enviar mensagens e envie a ficha novamente para reativar.'
+        });
 
         warn.mockRestore();
     });
+
+    it('perda de acesso abaixo de 5 falhas mantém o vínculo e não envia DM', async () => {
+        db.irt_sheets.findMany.mockResolvedValue([
+            {
+                id: 7,
+                sheet_id: 10,
+                user_id: 1,
+                msg_id: '111111111111111111',
+                channel_id: '222222222222222222'
+            }
+        ]);
+        db.$queryRaw
+            .mockResolvedValueOnce([{ id: 7, last_synced_at: null }])
+            .mockResolvedValueOnce([{ sync_failures: 1 }]);
+        rest.patch.mockRejectedValueOnce({ code: 50013, message: 'Missing Permissions' });
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+        const result = await syncSheet({ sheet, user, language: 'pt-br' });
+
+        expect(result).toEqual({ updated: 0, failed: 1, skipped: false });
+        expect(db.$queryRaw).toHaveBeenCalledTimes(2);
+        expect(db.$executeRaw).not.toHaveBeenCalled();
+        expect(rest.post).not.toHaveBeenCalled();
+
+        warn.mockRestore();
+    });
+
+    it('envia uma única DM quando vários vínculos perdem o acesso na mesma execução', async () => {
+        db.irt_sheets.findMany.mockResolvedValue([
+            {
+                id: 7,
+                sheet_id: 10,
+                user_id: 1,
+                msg_id: '111111111111111111',
+                channel_id: '222222222222222222'
+            },
+            {
+                id: 8,
+                sheet_id: 10,
+                user_id: 1,
+                msg_id: '333333333333333333',
+                channel_id: '444444444444444444'
+            }
+        ]);
+        db.$queryRaw
+            .mockResolvedValueOnce([
+                { id: 7, last_synced_at: null },
+                { id: 8, last_synced_at: null }
+            ])
+            .mockResolvedValueOnce([{ sync_failures: MAX_IRT_SYNC_FAILURES }])
+            .mockResolvedValueOnce([{ sync_failures: MAX_IRT_SYNC_FAILURES }]);
+        rest.patch
+            .mockRejectedValueOnce({ code: 50001, message: 'Missing Access' })
+            .mockRejectedValueOnce({ code: 50013, message: 'Missing Permissions' });
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+        const result = await syncSheet({ sheet, user, language: 'pt-br' });
+
+        expect(result).toEqual({ updated: 0, failed: 2, skipped: false });
+        expect(db.$executeRaw).toHaveBeenCalledTimes(2);
+        const dmChannels = rest.post.mock.calls.filter(([url]) => url === '/users/@me/channels');
+
+        expect(dmChannels).toHaveLength(1);
+        const dmMessages = rest.post.mock.calls.filter(([url]) => String(url).endsWith('/messages'));
+
+        expect(dmMessages).toHaveLength(1);
+        expect(dmMessages[0][1].body.content).toContain('O Kami perdeu o acesso ao canal onde a ficha "Test Sheet"');
+
+        warn.mockRestore();
+    });
+
+    it('não envia DM quando o dono não tem discord_id', async () => {
+        db.irt_sheets.findMany.mockResolvedValue([
+            {
+                id: 7,
+                sheet_id: 10,
+                user_id: 1,
+                msg_id: '111111111111111111',
+                channel_id: '222222222222222222'
+            }
+        ]);
+        db.$queryRaw
+            .mockResolvedValueOnce([{ id: 7, last_synced_at: null }])
+            .mockResolvedValueOnce([{ sync_failures: MAX_IRT_SYNC_FAILURES }]);
+        rest.patch.mockRejectedValueOnce({ code: 50001, message: 'Missing Access' });
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+        const result = await syncSheet({
+            sheet,
+            user: fakeUserRow({ id: 1, discord_id: null }),
+            language: 'pt-br'
+        });
+
+        expect(result).toEqual({ updated: 0, failed: 1, skipped: false });
+        expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+        expect(rest.post).not.toHaveBeenCalled();
+
+        warn.mockRestore();
+    });
+
+    it('não lança nem altera o retorno quando a DM de perda de acesso falha', async () => {
+        db.irt_sheets.findMany.mockResolvedValue([
+            {
+                id: 7,
+                sheet_id: 10,
+                user_id: 1,
+                msg_id: '111111111111111111',
+                channel_id: '222222222222222222'
+            }
+        ]);
+        db.$queryRaw
+            .mockResolvedValueOnce([{ id: 7, last_synced_at: null }])
+            .mockResolvedValueOnce([{ sync_failures: MAX_IRT_SYNC_FAILURES }]);
+        rest.patch.mockRejectedValueOnce({ code: 50013, message: 'Missing Permissions' });
+        rest.post.mockRejectedValueOnce({ code: 50007, message: 'Cannot send messages to this user' });
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+        const result = await syncSheet({ sheet, user, language: 'pt-br' });
+
+        expect(result).toEqual({ updated: 0, failed: 1, skipped: false });
+        expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+        expect(rest.post).toHaveBeenCalledWith(
+            '/users/@me/channels',
+            expect.objectContaining({ body: { recipient_id: user.discord_id } })
+        );
+        expect(warn).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ event: 'discord.dm.failed' }));
+
+        warn.mockRestore();
+    });
+
+    it('não envia DM quando o vínculo é removido por Unknown Message', async () => {
+        db.irt_sheets.findMany.mockResolvedValue([
+            {
+                id: 7,
+                sheet_id: 10,
+                user_id: 1,
+                msg_id: '111111111111111111',
+                channel_id: '222222222222222222'
+            }
+        ]);
+        db.$queryRaw
+            .mockResolvedValueOnce([{ id: 7, last_synced_at: null }])
+            .mockResolvedValueOnce([{ sync_failures: MAX_IRT_SYNC_FAILURES }]);
+        rest.patch.mockRejectedValueOnce({ code: 10008, message: 'Unknown Message' });
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+        const result = await syncSheet({ sheet, user, language: 'pt-br' });
+
+        expect(result).toEqual({ updated: 0, failed: 1, skipped: false });
+        expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+        expect(rest.post).not.toHaveBeenCalled();
+
+        warn.mockRestore();
+    });
+
+    it.each([
+        ['Unknown Message', { code: 10008, message: 'Unknown Message' }],
+        ['Missing Access', { code: 50001, message: 'Missing Access' }],
+        ['Missing Permissions', { code: 50013, message: 'Missing Permissions' }]
+    ])(
+        'mantém o vínculo e não envia DM quando o contador foi zerado por outra sincronização (%s)',
+        async (_label, discordError) => {
+            db.irt_sheets.findMany.mockResolvedValue([
+                {
+                    id: 7,
+                    sheet_id: 10,
+                    user_id: 1,
+                    msg_id: '111111111111111111',
+                    channel_id: '222222222222222222'
+                }
+            ]);
+            db.$queryRaw
+                .mockResolvedValueOnce([{ id: 7, last_synced_at: null }])
+                .mockResolvedValueOnce([{ sync_failures: MAX_IRT_SYNC_FAILURES }]);
+
+            // O banco só remove o vínculo se o contador ainda estiver no limite.
+            // O mock reproduz essa regra: sem a condição, a linha seria apagada.
+            db.$executeRaw.mockImplementation(async strings => {
+                const sql = Array.isArray(strings) ? strings.join('') : String(strings);
+
+                return sql.includes('sync_failures >=') ? 0 : 1;
+            });
+
+            rest.patch.mockRejectedValueOnce(discordError);
+
+            const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+            const result = await syncSheet({ sheet, user, language: 'pt-br' });
+
+            expect(result).toEqual({ updated: 0, failed: 1, skipped: false });
+            expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+            expect(rest.post).not.toHaveBeenCalled();
+            expect(warn).toHaveBeenCalledWith(
+                expect.stringContaining('the link was kept'),
+                expect.objectContaining({
+                    event: 'sheet.sync.link_kept',
+                    sheet_id: 10,
+                    sheet_name: 'Test Sheet',
+                    sheet_owner_id: 1,
+                    sync_failures: MAX_IRT_SYNC_FAILURES
+                })
+            );
+
+            warn.mockRestore();
+        }
+    );
 
     it('ignora ficha sem vínculo IRT sem renderizar nem logar', async () => {
         db.irt_sheets.findMany.mockResolvedValue([]);

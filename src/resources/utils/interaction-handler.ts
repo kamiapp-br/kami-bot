@@ -98,6 +98,10 @@ class Interaction {
     private commandStartedAt: number | null = null;
     /** Verdadeiro depois que a resposta HTTP da interação foi enviada. */
     private responded = false;
+    /** Força respostas efêmeras quando o canal não aceita mensagens normais. */
+    private forceEphemeral = false;
+    /** Aviso anexado ao conteúdo final do reply quando o fallback está ativo. */
+    private replyNotice: string | null = null;
     constructor(interaction: Interaction, res: Response) {
         this.app_permissions = interaction.app_permissions;
         this.application_id = interaction.application_id;
@@ -245,6 +249,21 @@ class Interaction {
         return this.responded;
     }
 
+    /**
+     * Faz a interação responder somente para o autor (ephemeral) e anexa o
+     * aviso ao conteúdo do `reply`, para o caso em que o bot não pode enviar
+     * mensagens normais no canal mas ainda responde pelo token da interação.
+     */
+    enableEphemeralFallback(notice: string): void {
+        this.forceEphemeral = true;
+        this.replyNotice = notice;
+    }
+
+    /** O fallback ephemeral global desta interação está ativo? */
+    isEphemeralFallbackEnabled(): boolean {
+        return this.forceEphemeral;
+    }
+
     async acknowledge(ephemeral?: boolean) {
         if (!this.isAutocomplete()) {
             this.responded = true;
@@ -257,7 +276,7 @@ class Interaction {
                 await this.res.json({
                     type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
                     data: {
-                        flags: ephemeral ? InteractionResponseFlags.EPHEMERAL : undefined
+                        flags: ephemeral || this.forceEphemeral ? InteractionResponseFlags.EPHEMERAL : undefined
                     }
                 });
             }
@@ -269,9 +288,7 @@ class Interaction {
     async reply(data: Message_Data) {
         if (!this.isAutocomplete()) {
             const msg = await rest.patch(Routes.webhookMessage(this.application_id, this.token, '@original'), {
-                body: {
-                    ...data
-                },
+                body: this.buildReplyBody(data),
                 headers: {
                     'Content-Type': 'application/json'
                 }
@@ -283,12 +300,44 @@ class Interaction {
         }
     }
 
+    private buildReplyBody(data: Message_Data): Message_Data {
+        if (!this.replyNotice) {
+            return { ...data };
+        }
+
+        const notice = this.replyNotice;
+        const originalContent = typeof data.content === 'string' ? data.content : '';
+
+        if (originalContent.includes(notice)) {
+            return { ...data };
+        }
+
+        if (!originalContent) {
+            return { ...data, content: notice };
+        }
+
+        const separator = '\n\n';
+        const maxContentLength = 2000 - separator.length - notice.length;
+
+        if (originalContent.length + separator.length + notice.length > 2000) {
+            const truncated = maxContentLength > 0 ? originalContent.slice(0, maxContentLength) : '';
+
+            return {
+                ...data,
+                content: truncated ? `${truncated}${separator}${notice}` : notice
+            };
+        }
+
+        return { ...data, content: `${originalContent}${separator}${notice}` };
+    }
+
     async followUp(data: Message_Data) {
         if (!this.isAutocomplete()) {
+            const body: Message_Data = this.forceEphemeral
+                ? { ...data, flags: (data.flags ?? 0) | InteractionResponseFlags.EPHEMERAL }
+                : { ...data };
             const msg = await rest.post(`/webhooks/${this.application_id}/${this.token}`, {
-                body: {
-                    ...data
-                },
+                body,
                 headers: {
                     'Content-Type': 'application/json'
                 }
